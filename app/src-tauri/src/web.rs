@@ -7,7 +7,7 @@
 //! cookie from `POST /api/login` with the password set in Settings.
 
 use super::*;
-use axum::extract::{Path as UrlPath, State as AxState};
+use axum::extract::{DefaultBodyLimit, Path as UrlPath, State as AxState};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -90,7 +90,7 @@ pub async fn restart(app: AppHandle) {
         .route("/api/session", get(session))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
-        .route("/api/invoke/{cmd}", post(invoke))
+        .route("/api/invoke/{cmd}", post(invoke).layer(DefaultBodyLimit::max(48 * 1024 * 1024)))
         .route("/api/events", get(events))
         .fallback(asset)
         .with_state(app.clone());
@@ -269,6 +269,7 @@ async fn dispatch(app: &AppHandle, cmd: &str, a: Value) -> Res<Value> {
         "chat_list" => out(chat_list(arg(&a, "mode")?)),
         "chat_load" => out(chat_load(arg(&a, "id")?)?),
         "dir_exists" => out(dir_exists(arg(&a, "path")?)),
+        "attach_extract" => out(attach_extract(arg(&a, "name")?, arg(&a, "dataB64")?).await?),
         "chat_save" => out(chat_save(st(), arg(&a, "record")?)?),
         "chat_delete" => out(chat_delete(arg(&a, "id")?)?),
         "chat_delete_all" => out(chat_delete_all()?),

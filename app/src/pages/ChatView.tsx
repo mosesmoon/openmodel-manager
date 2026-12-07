@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { api, ApprovalRequest, ChatEvent, ChatMeta, Endpoint, errText, Message, on } from "../api";
+import { api, ApprovalRequest, Attachment, ChatEvent, ChatMeta, Endpoint, errText, Message, on } from "../api";
 import { useApp } from "../App";
 import { useI18n } from "../i18n";
 import { Markdown } from "../markdown";
 
 type Item =
-  | { kind: "user"; text: string; images: string[] }
+  // `files` shows only the names of attached documents; their text lives in `history`. Absent in older records.
+  | { kind: "user"; text: string; images: string[]; files?: { name: string; chars: number }[] }
   | { kind: "assistant"; text: string; reasoning: string }
   | { kind: "tool"; id: string; name: string; args: string; result?: string; ok?: boolean }
   | { kind: "notice"; text: string; bad?: boolean };
@@ -27,6 +28,21 @@ interface Props {
 
 const newId = () => crypto.randomUUID();
 
+const DOC_EXT = [".pdf", ".docx", ".pptx", ".xlsx"];
+const MAX_DOC = 32 * 1024 * 1024;
+
+// Chunks are a multiple of 3 bytes so each encodes without padding and they concatenate;
+// small slices keep String.fromCharCode.apply clear of the argument-count limit.
+function toBase64(bytes: Uint8Array): string {
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += 24576) {
+    parts.push(btoa(String.fromCharCode.apply(null, bytes.subarray(i, i + 24576) as unknown as number[])));
+  }
+  return parts.join("");
+}
+
+const blockOf = (d: Attachment) => `<attachment name="${d.name.replace(/"/g, "'")}">\n${d.text}\n</attachment>`;
+
 export default function ChatView({ mode, workspace, onPlan, toolbar, onWorkspace, openOnMount, onOpened }: Props) {
   const { t, lang } = useI18n();
   const { settings, llm, fail } = useApp();
@@ -40,6 +56,8 @@ export default function ChatView({ mode, workspace, onPlan, toolbar, onWorkspace
   const [history, setHistory] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [images, setImages] = useState<string[]>([]);
+  const [docs, setDocs] = useState<Attachment[]>([]);
+  const [reading, setReading] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [tools, setTools] = useState(true);
   const [source, setSource] = useState<string>("local");
@@ -97,15 +115,19 @@ export default function ChatView({ mode, workspace, onPlan, toolbar, onWorkspace
 
   const send = async () => {
     const text = input.trim();
-    if ((!text && images.length === 0) || busy) return;
+    if ((!text && images.length === 0 && docs.length === 0) || busy || reading.length > 0) return;
+    // The model gets the documents' text ahead of the typed text; the screen shows only names.
+    const sent = [docs.map(blockOf).join("\n"), text].filter(Boolean).join("\n\n");
     const content: unknown = images.length
-      ? [{ type: "text", text }, ...images.map((url) => ({ type: "image_url", image_url: { url } }))]
-      : text;
+      ? [{ type: "text", text: sent }, ...images.map((url) => ({ type: "image_url", image_url: { url } }))]
+      : sent;
     const msgs: Message[] = [...history, { role: "user", content }];
     const cid = convId;
-    setItems((xs) => [...xs, { kind: "user", text, images }]);
+    const files = docs.map((d) => ({ name: d.name, chars: d.chars }));
+    setItems((xs) => [...xs, files.length ? { kind: "user", text, images, files } : { kind: "user", text, images }]);
     setInput("");
     setImages([]);
+    setDocs([]);
     setBusy(true);
     setStats("");
     try {
@@ -195,11 +217,37 @@ export default function ChatView({ mode, workspace, onPlan, toolbar, onWorkspace
       : d.toLocaleDateString(lang, { month: "numeric", day: "numeric" });
   };
 
+  const attachErr = (e: unknown) => {
+    const s = errText(e);
+    const code = /^(too_large|unsupported|no_text|bad_file)\b/.exec(s)?.[1];
+    fail(code ? t(`chat.attach_err_${code}` as "chat.attach_err_bad_file") : s);
+  };
+
+  const attachDoc = async (f: File) => {
+    if (f.size > MAX_DOC) return attachErr("too_large");
+    setReading((xs) => [...xs, f.name]);
+    try {
+      const b64 = toBase64(new Uint8Array(await f.arrayBuffer()));
+      const d = await api.attachExtract(f.name, b64);
+      setDocs((xs) => [...xs, d]);
+    } catch (e) {
+      attachErr(e);
+    } finally {
+      setReading((xs) => { const i = xs.indexOf(f.name); return i < 0 ? xs : [...xs.slice(0, i), ...xs.slice(i + 1)]; });
+    }
+  };
+
   const attach = (files: FileList | null) => {
     for (const f of Array.from(files ?? [])) {
-      const r = new FileReader();
-      r.onload = () => setImages((xs) => [...xs, String(r.result)]);
-      r.readAsDataURL(f);
+      if (f.type.startsWith("image/")) {
+        const r = new FileReader();
+        r.onload = () => setImages((xs) => [...xs, String(r.result)]);
+        r.readAsDataURL(f);
+      } else if (DOC_EXT.some((x) => f.name.toLowerCase().endsWith(x))) {
+        attachDoc(f);
+      } else {
+        attachErr("unsupported");
+      }
     }
   };
 
@@ -264,15 +312,28 @@ export default function ChatView({ mode, workspace, onPlan, toolbar, onWorkspace
         ))}
       </div>
 
-      {images.length > 0 && (
+      {(images.length > 0 || docs.length > 0 || reading.length > 0) && (
         <div className="row">
           {images.map((src, i) => (
             <img key={i} src={src} style={{ height: 48, borderRadius: 4, cursor: "pointer" }} title="×" onClick={() => setImages((xs) => xs.filter((_, j) => j !== i))} />
           ))}
+          {docs.map((d, i) => (
+            <span key={i} className="fchip" title={d.truncated ? `${d.name} · ${t("chat.attach_truncated")}` : d.name}>
+              <span className="fchip-name">{d.name}</span>
+              <span className="fchip-meta">{d.chars.toLocaleString(lang)} {t("chat.attach_chars")}{d.truncated ? " ⚠" : ""}</span>
+              <button className="fchip-x" aria-label={t("common.remove")} title={t("common.remove")} onClick={() => setDocs((xs) => xs.filter((_, j) => j !== i))}>×</button>
+            </span>
+          ))}
+          {reading.map((n, i) => (
+            <span key={i} className="fchip pending" title={t("chat.attach_reading")}>
+              <span className="fchip-name">{n}</span>
+              <span className="fchip-meta">…</span>
+            </span>
+          ))}
         </div>
       )}
       <div className="composer">
-        <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={(e) => { attach(e.target.files); e.target.value = ""; }} />
+        <input ref={fileRef} type="file" accept="image/*,.pdf,.docx,.pptx,.xlsx" multiple hidden onChange={(e) => { attach(e.target.files); e.target.value = ""; }} />
         <button className="btn" title={t("chat.attach")} onClick={() => fileRef.current?.click()}>＋</button>
         <textarea
           rows={2}
@@ -289,7 +350,7 @@ export default function ChatView({ mode, workspace, onPlan, toolbar, onWorkspace
         {busy ? (
           <button className="btn" onClick={() => api.chatStop(session)}>{t("common.stop")}</button>
         ) : (
-          <button className="btn primary" disabled={blocked || (mode === "agent" && !workspace)} onClick={send}>{t("common.send")}</button>
+          <button className="btn primary" disabled={blocked || reading.length > 0 || (mode === "agent" && !workspace)} onClick={send}>{t("common.send")}</button>
         )}
       </div>
     </div>
@@ -326,6 +387,11 @@ function ItemView({ it }: { it: Item }) {
       return (
         <div className="msg user">
           {it.text}
+          {it.files && it.files.length > 0 && (
+            <div className="fchips">
+              {it.files.map((f, i) => <span key={i} className="fchip" title={f.name}><span className="fchip-name">{f.name}</span></span>)}
+            </div>
+          )}
           {it.images.map((s, i) => <img key={i} className="att" src={s} />)}
         </div>
       );

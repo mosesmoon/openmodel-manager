@@ -247,6 +247,13 @@ code.cmd { display: block; background: var(--code); border: 1px solid var(--line
 .md table { border-collapse: collapse; font-size: .95em; }
 .md th, .md td { border: 1px solid var(--line); padding: 5px 10px; vertical-align: top; }
 .md th { background: var(--panel-2); text-align: left; }
+.fchips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; white-space: normal; }
+.fchip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; padding: 2px 8px; border: 1px solid var(--line); border-radius: 99px; background: var(--panel-2); color: var(--text); font-size: 12px; }
+.fchip.pending { color: var(--muted); }
+.fchip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 220px; }
+.fchip-meta { color: var(--muted); white-space: nowrap; flex: none; }
+.fchip-x { flex: none; border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 14px; line-height: 1; }
+.fchip-x:hover { color: var(--bad); }
 .msg img.att { max-width: 220px; border-radius: 6px; display: block; margin-top: 6px; }
 details.tool, details.think { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; font-size: 12.5px; margin: 4px 0; }
 details.tool summary, details.think summary { cursor: pointer; color: var(--muted); }

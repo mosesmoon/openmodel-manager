@@ -268,6 +268,11 @@
     read_media: () => "",
     chat_send: chatSend,
     agent_send: agentSend,
+    attach_extract: async ({ name }) => {
+      await wait(200);
+      const text = "Quarterly report\n\nRevenue grew 12% year over year.";
+      return { name, kind: (name.split(".").pop() || "pdf").toLowerCase(), text, chars: text.length, truncated: false };
+    },
     chat_list: ({ mode }) => state.chats.filter((c) => !mode || c.mode === mode).map(({ history, items, ...meta }) => meta).sort((a, b) => b.updated - a.updated),
     dir_exists: () => true,
     chat_load: ({ id }) => {

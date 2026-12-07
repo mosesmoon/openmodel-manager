@@ -6,6 +6,7 @@
 //! the only remote hosts contacted are the ones in [`config::Settings`].
 
 pub mod agent;
+pub mod attach;
 pub mod catalog;
 pub mod chatlog;
 pub mod config;
@@ -18,6 +19,7 @@ pub mod hf;
 pub mod library;
 pub mod anthropic;
 pub mod llm;
+pub mod magnitude;
 pub mod net;
 pub mod pyengine;
 pub mod strata;

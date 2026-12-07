@@ -7,6 +7,8 @@ export type EngineKind = "llama" | "sd";
 export type Tier = "fast" | "ok" | "slow" | "crawl";
 
 export type ApiKind = "openai" | "anthropic";
+/** A document's extracted text (PDF, DOCX, PPTX, XLSX); errors are "code: message" strings. */
+export interface Attachment { name: string; kind: "pdf" | "docx" | "pptx" | "xlsx"; text: string; chars: number; truncated: boolean }
 export interface Endpoint { base_url: string; api_key?: string | null; model: string; kind?: ApiKind }
 export interface NamedEndpoint extends Endpoint { name: string; provider?: string | null }
 
@@ -205,6 +207,8 @@ export const api = {
   readMedia: (path: string) => invoke<string>("read_media", { path }),
   chatSend: (session: string, endpoint: Endpoint | null, messages: Message[], tools: boolean) => invoke<Message[]>("chat_send", { session, endpoint, messages, tools }),
   agentSend: (session: string, endpoint: Endpoint | null, messages: Message[], workspace: string) => invoke<Message[]>("agent_send", { session, endpoint, messages, workspace }),
+  // Tauri maps camelCase argument keys to the Rust snake_case ones (no multi-word precedent here).
+  attachExtract: (name: string, dataB64: string) => invoke<Attachment>("attach_extract", { name, dataB64 }),
   chatList: (mode?: ChatMode) => invoke<ChatMeta[]>("chat_list", { mode: mode ?? null }),
   chatLoad: (id: string) => invoke<ChatRecord>("chat_load", { id }),
   dirExists: (path: string) => invoke<boolean>("dir_exists", { path }),

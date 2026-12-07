@@ -8,6 +8,7 @@
 
 use openmodel_core::{
     agent::{self, AgentToolbox},
+    attach,
     catalog::{Catalog, CatalogModel},
     chatlog::{self, ChatMeta, ChatMode, ChatRecord},
     config::{data_dir, Settings},
@@ -976,6 +977,18 @@ fn dir_exists(path: String) -> bool {
 }
 
 #[tauri::command]
+async fn attach_extract(name: String, data_b64: String) -> Res<attach::Extracted> {
+    use base64::Engine;
+    if data_b64.len() > attach::MAX_FILE_BYTES / 3 * 4 + 4 {
+        return Err(format!("too_large: {name}"));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data_b64).map_err(|_| "bad_file: not base64".to_string())?;
+    tokio::task::spawn_blocking(move || attach::extract(&name, &bytes).map_err(|e| e.to_string()))
+        .await
+        .map_err(|_| "bad_file: extraction failed".to_string())?
+}
+
+#[tauri::command]
 fn chat_save(state: State<AppState>, record: ChatRecord) -> Res<()> {
     chatlog::save(&data_dir(), state.settings().save_chats, record).map_err(errs)
 }
@@ -1070,6 +1083,7 @@ pub fn run() {
             chat_list,
             chat_load,
             dir_exists,
+            attach_extract,
             chat_save,
             chat_delete,
             chat_delete_all,
