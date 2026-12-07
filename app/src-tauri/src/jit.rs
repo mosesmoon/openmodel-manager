@@ -29,6 +29,8 @@ pub struct Jit {
     loading: tokio::sync::Mutex<()>,
     /// Models loaded beside the main one (`AppState::llm`), oldest first.
     extra: Mutex<Vec<Extra>>,
+    /// Magnitude's model list and when it was asked; see `magnitude_models`.
+    magnitude_seen: Mutex<Option<(std::time::Instant, Vec<String>)>>,
 }
 
 struct Extra {
@@ -53,7 +55,7 @@ pub struct JitLoaded {
 
 impl Default for Jit {
     fn default() -> Self {
-        Jit { restarting: tokio::sync::Mutex::new(()), listeners: Mutex::new(vec![]), status: Mutex::new(JitStatus::default()), loading: tokio::sync::Mutex::new(()), extra: Mutex::new(vec![]) }
+        Jit { restarting: tokio::sync::Mutex::new(()), listeners: Mutex::new(vec![]), status: Mutex::new(JitStatus::default()), loading: tokio::sync::Mutex::new(()), extra: Mutex::new(vec![]), magnitude_seen: Mutex::new(None) }
     }
 }
 
@@ -174,11 +176,38 @@ async fn models(AxState(app): AxState<AppHandle>, headers: HeaderMap) -> Respons
     if !authorized(&state.settings(), &headers) {
         return oai_error(StatusCode::UNAUTHORIZED, "invalid API key");
     }
-    Json(json!({"object": "list", "data": model_ids(&state).into_iter().map(model_obj).collect::<Vec<_>>()})).into_response()
+    let own = model_ids(&state);
+    let mut data: Vec<Value> = own.iter().cloned().map(|id| model_obj(id, "openmodel")).collect();
+    // Our own models win a name clash, so a clash is listed once.
+    data.extend(magnitude_models(&state).await.into_iter().filter(|m| !own.iter().any(|o| o.eq_ignore_ascii_case(m))).map(|id| model_obj(id, "magnitude")));
+    Json(json!({"object": "list", "data": data})).into_response()
 }
 
-fn model_obj(id: String) -> Value {
-    json!({"id": id, "object": "model", "created": 0, "owned_by": "openmodel"})
+fn model_obj(id: String, owner: &str) -> Value {
+    json!({"id": id, "object": "model", "created": 0, "owned_by": owner})
+}
+
+/// Model ids of a running Magnitude; empty when it is not running. The
+/// answer is kept for a few seconds: every gateway call asks, and on Windows
+/// a refused connection to a closed local port takes a second or two, which
+/// would otherwise be added to each request while Magnitude is not running.
+async fn magnitude_models(state: &AppState) -> Vec<String> {
+    const KEEP: Duration = Duration::from_secs(5);
+    if let Some((at, ids)) = state.jit.magnitude_seen.lock().unwrap().as_ref() {
+        if at.elapsed() < KEEP {
+            return ids.clone();
+        }
+    }
+    let ids = tokio::time::timeout(Duration::from_millis(1500), magnitude::models(&state.local_http)).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+    *state.jit.magnitude_seen.lock().unwrap() = Some((std::time::Instant::now(), ids.clone()));
+    ids
+}
+
+/// Where a request for Magnitude goes: its OpenAI API lives under `/inference`.
+/// `/v1/chat/completions?x=1` becomes `<base>/inference/v1/chat/completions?x=1`.
+fn magnitude_url(base: &str, path_and_query: &str) -> Option<String> {
+    let rest = path_and_query.strip_prefix("/v1/")?;
+    Some(format!("{}/inference/v1/{rest}", base.trim_end_matches('/')))
 }
 
 /// With JIT every downloaded model, otherwise the ones running.
@@ -207,8 +236,11 @@ async fn model(AxState(app): AxState<AppHandle>, axum::extract::Path(id): axum::
     if !authorized(&state.settings(), &headers) {
         return oai_error(StatusCode::UNAUTHORIZED, "invalid API key");
     }
-    match model_ids(&state).into_iter().find(|m| m.eq_ignore_ascii_case(id.trim())) {
-        Some(m) => Json(model_obj(m)).into_response(),
+    if let Some(m) = model_ids(&state).into_iter().find(|m| m.eq_ignore_ascii_case(id.trim())) {
+        return Json(model_obj(m, "openmodel")).into_response();
+    }
+    match magnitude_models(&state).await.into_iter().find(|m| m.eq_ignore_ascii_case(id.trim())) {
+        Some(m) => Json(model_obj(m, "magnitude")).into_response(),
         None => oai_error(StatusCode::NOT_FOUND, format!("model \"{id}\" not found (see GET /v1/models)")),
     }
 }
@@ -250,6 +282,10 @@ async fn call(AxState(app): AxState<AppHandle>, method: Method, uri: Uri, header
         return oai_error(StatusCode::UNAUTHORIZED, "invalid API key");
     }
     let wanted = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v.get("model").and_then(Value::as_str).map(String::from)).unwrap_or_default();
+    if let Some(url) = magnitude_target(&state, &s, wanted.trim(), &uri).await {
+        release_own_models(&state).await;
+        return send(&state.local_http, method, url, &headers, body, true).await;
+    }
     let port = if !s.jit_api || wanted.trim().is_empty() {
         // No model named: whatever runs now.
         let st = state.llm.status();
@@ -269,6 +305,43 @@ async fn call(AxState(app): AxState<AppHandle>, method: Method, uri: Uri, header
     forward(&state, method, &uri, &headers, body, port).await
 }
 
+/// The Magnitude URL for a request whose `model` is one Magnitude serves, or
+/// None when it goes to this app's own models: no model named, Magnitude not
+/// running, a model it does not list, or a name this app's models also use.
+async fn magnitude_target(state: &AppState, s: &Settings, wanted: &str, uri: &Uri) -> Option<String> {
+    if wanted.is_empty() {
+        return None;
+    }
+    // This app's models win a name clash, and are checked first: no network needed.
+    let own = running_port(state, wanted).is_some() || library::list(&s.models_dir, &data_dir()).iter().any(|m| matches(&m.path, wanted));
+    if own || !magnitude_models(state).await.iter().any(|m| m == wanted) {
+        return None;
+    }
+    magnitude_url(&magnitude::base_url(), uri.path_and_query()?.as_str())
+}
+
+/// Unload this app's models so both engines do not hold the GPU at once.
+async fn release_own_models(state: &AppState) {
+    let _one = state.jit.loading.lock().await;
+    stop_extra(state).await;
+    if matches!(state.llm.status().state, ServerState::Ready | ServerState::Starting) {
+        state.llm.stop().await;
+    }
+}
+
+/// The other half of the hand-over: before one of this app's models loads,
+/// ask a running Magnitude to unload its model. Best effort and bounded; a
+/// failure never holds the request back.
+async fn release_magnitude(state: &AppState) {
+    if !magnitude::healthy(&state.local_http).await {
+        return;
+    }
+    let Some(i) = magnitude::installed(&state.settings()) else { return };
+    let mut cmd = magnitude::stop_models_command(&i.bin);
+    cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), cmd.status()).await;
+}
+
 /// Load `wanted`, keeping what is loaded when the GPU has room for both.
 async fn load(state: &AppState, wanted: &str) -> Res<u16> {
     let _one = state.jit.loading.lock().await;
@@ -280,6 +353,7 @@ async fn load(state: &AppState, wanted: &str) -> Res<u16> {
         .into_iter()
         .find(|m| matches(&m.path, wanted))
         .ok_or_else(|| format!("model \"{wanted}\" is not downloaded (see GET /v1/models)"))?;
+    release_magnitude(state).await;
     let opts = RunOptions { path: model.path.clone(), ctx: None, custom_args: None, vision: true, engine: None };
     let machine = state.machine().await;
 
@@ -320,9 +394,16 @@ async fn load(state: &AppState, wanted: &str) -> Res<u16> {
 
 async fn forward(state: &AppState, method: Method, uri: &Uri, headers: &HeaderMap, body: Bytes, port: u16) -> Response {
     let url = format!("http://127.0.0.1:{port}{}", uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"));
-    let mut req = state.http.request(method, url).body(body);
+    send(&state.http, method, url, headers, body, false).await
+}
+
+/// Pass a request to `url` and stream the answer back. `drop_auth` keeps the
+/// client's `Authorization` (this app's API key) from reaching a backend that
+/// needs none.
+async fn send(http: &reqwest::Client, method: Method, url: String, headers: &HeaderMap, body: Bytes, drop_auth: bool) -> Response {
+    let mut req = http.request(method, url).body(body);
     for (k, v) in headers {
-        if k != header::HOST && k != header::CONTENT_LENGTH && k != header::CONNECTION {
+        if k != header::HOST && k != header::CONTENT_LENGTH && k != header::CONNECTION && !(drop_auth && k == header::AUTHORIZATION) {
             req = req.header(k, v);
         }
     }
@@ -337,5 +418,49 @@ async fn forward(state: &AppState, method: Method, uri: &Uri, headers: &HeaderMa
             out.body(Body::from_stream(r.bytes_stream())).unwrap_or_else(|_| oai_error(StatusCode::BAD_GATEWAY, "bad response"))
         }
         Err(e) => oai_error(StatusCode::BAD_GATEWAY, format!("model server: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn magnitude_paths() {
+        let b = "http://127.0.0.1:10100";
+        assert_eq!(magnitude_url(b, "/v1/chat/completions").as_deref(), Some("http://127.0.0.1:10100/inference/v1/chat/completions"));
+        assert_eq!(magnitude_url(b, "/v1/embeddings?a=1&b=x%20y").as_deref(), Some("http://127.0.0.1:10100/inference/v1/embeddings?a=1&b=x%20y"));
+        assert_eq!(magnitude_url("http://h:1/", "/v1/models/x").as_deref(), Some("http://h:1/inference/v1/models/x"));
+        // Only the OpenAI routes are forwarded.
+        assert_eq!(magnitude_url(b, "/props"), None);
+        assert_eq!(magnitude_url(b, "/v1"), None);
+    }
+
+    /// The API key of this app must not reach Magnitude; other headers and the body do.
+    #[tokio::test]
+    async fn forward_to_magnitude_drops_the_api_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = c.read(&mut buf).await.unwrap();
+            let body = r#"{"ok":true}"#;
+            let r = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            c.write_all(r.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_lowercase()
+        });
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, "Bearer secret-key".parse().unwrap());
+        h.insert("x-trace", "t1".parse().unwrap());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = magnitude_url(&format!("http://{addr}"), "/v1/chat/completions?q=1").unwrap();
+        let r = send(&http, Method::POST, url, &h, Bytes::from_static(b"{\"model\":\"m\"}"), true).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let req = seen.await.unwrap();
+        assert!(req.starts_with("post /inference/v1/chat/completions?q=1 "), "{req}");
+        assert!(req.contains("x-trace: t1") && req.contains("{\"model\":\"m\"}"), "{req}");
+        assert!(!req.contains("authorization") && !req.contains("secret-key"), "{req}");
     }
 }

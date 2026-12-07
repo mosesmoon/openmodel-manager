@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, ApprovalRequest, Attachment, ChatEvent, ChatMeta, Endpoint, errText, Message, on } from "../api";
+import { api, ApprovalRequest, Attachment, ChatEvent, ChatMeta, Endpoint, errText, MagnitudeStatus, Message, on } from "../api";
 import { useApp } from "../App";
 import { useI18n } from "../i18n";
 import { Markdown } from "../markdown";
@@ -27,6 +27,9 @@ interface Props {
 }
 
 const newId = () => crypto.randomUUID();
+// Source value for a Magnitude model; endpoint names cannot clash with it by accident.
+const MAG = "magnitude:";
+const MAG_URL = "http://127.0.0.1:10100";
 
 const DOC_EXT = [".pdf", ".docx", ".pptx", ".xlsx"];
 const MAX_DOC = 32 * 1024 * 1024;
@@ -107,8 +110,15 @@ export default function ChatView({ mode, workspace, onPlan, toolbar, onWorkspace
     if (el) el.scrollTop = el.scrollHeight;
   }, [items, approvals]);
 
+  // Magnitude's models, when its service is up. Failures stay silent: no options then.
+  const [mag, setMag] = useState<MagnitudeStatus | null>(null);
+  const loadMag = () => api.magnitudeStatus().then((s) => setMag(s.running && s.models.length ? s : null), () => setMag(null));
+  useEffect(() => { loadMag(); }, []);
+
   const endpoint = (): Endpoint | null => {
     if (source === "local") return null;
+    // Never fall back to local when the service went away: the request fails visibly instead.
+    if (source.startsWith(MAG)) return { base_url: (mag?.url ?? MAG_URL) + "/inference/v1", api_key: null, model: source.slice(MAG.length), kind: "openai" };
     const e = settings.endpoints.find((x) => x.name === source);
     return e ? { base_url: e.base_url, api_key: e.api_key, model: e.model, kind: e.kind ?? "openai" } : null;
   };
@@ -185,7 +195,14 @@ export default function ChatView({ mode, workspace, onPlan, toolbar, onWorkspace
       const ok = await api.dirExists(rec.workspace).catch(() => false);
       if (ok) return onWorkspace(rec.workspace, id);
     }
-    const known = rec.source === "local" || settings.endpoints.some((x) => x.name === rec.source);
+    // The mount-time status fetch may not have finished yet, so ask again for a Magnitude source.
+    let magNow = mag;
+    if (rec.source.startsWith(MAG)) {
+      magNow = await api.magnitudeStatus().then((s) => (s.running && s.models.length ? s : null), () => null);
+      setMag(magNow);
+    }
+    const known = rec.source === "local" || settings.endpoints.some((x) => x.name === rec.source)
+      || (rec.source.startsWith(MAG) && !!magNow?.models.includes(rec.source.slice(MAG.length)));
     const notes: Item[] = [];
     if (!known) notes.push({ kind: "notice", text: `${t("chat.source_missing")} ${rec.source}` });
     if (mode === "agent" && rec.workspace && rec.workspace !== workspace) notes.push({ kind: "notice", text: `${t("chat.workspace_other")} ${rec.workspace}` });
@@ -283,9 +300,14 @@ export default function ChatView({ mode, workspace, onPlan, toolbar, onWorkspace
       <div className="row">
         <label className="row small">
           {t("chat.source")}
-          <select value={source} onChange={(e) => setSource(e.target.value)}>
+          <select value={source} onChange={(e) => setSource(e.target.value)} onFocus={loadMag}>
             <option value="local">{t("chat.local")}</option>
             {settings.endpoints.map((e) => <option key={e.name} value={e.name}>{e.name} · {e.model}</option>)}
+            {(mag || source.startsWith(MAG)) && (
+              <optgroup label="Magnitude">
+                {[...new Set([...(mag?.models ?? []), ...(source.startsWith(MAG) ? [source.slice(MAG.length)] : [])])].map((m) => <option key={m} value={MAG + m}>{m}</option>)}
+              </optgroup>
+            )}
           </select>
         </label>
         {mode === "chat" && (

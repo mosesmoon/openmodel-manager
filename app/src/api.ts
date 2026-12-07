@@ -127,7 +127,11 @@ export interface RepoListing { quants: { quant: string; files: RepoFile[]; total
 
 export interface InstalledEngine { kind: EngineKind; version: string; backend: Backend; binary: string; dir: string; source: string }
 export interface StrataInstall { version: string; launcher: string; dir: string }
-export interface Engines { llama: InstalledEngine[]; sd: InstalledEngine[]; recommended: Backend[]; strata: StrataInstall | null; strata_available: boolean; strata_data_dir: string }
+/** `managed` is false for a Magnitude the user installed themselves; this app only connects to it. */
+export interface MagnitudeInstall { version: string | null; bin: string; managed: boolean }
+/** `owned`: the service was started by this app (and so can be stopped by it). */
+export interface MagnitudeStatus { running: boolean; owned: boolean; models: string[]; url: string }
+export interface Engines { llama: InstalledEngine[]; sd: InstalledEngine[]; recommended: Backend[]; strata: StrataInstall | null; strata_available: boolean; strata_data_dir: string; magnitude: MagnitudeInstall | null; magnitude_available: boolean }
 
 export type ServerState = "stopped" | "starting" | "ready" | "crashed";
 export interface ServerStatus { state: ServerState; port: number; model: string | null; engine: string; safe_level: number; gpu_layers: [number, number] | null; api_key: string | null; exposed: string[]; last_crash: { problems: string[]; exit_code: number | null; tail: string[] } | null }
@@ -199,6 +203,11 @@ export const api = {
   strataManaged: () => invoke<ManagedModel[]>("strata_managed"),
   strataPlan: (id: string, set: string) => invoke<string>("strata_plan", { id, set }),
   strataStartManaged: (id: string, set: string, ctx: number | null) => invoke<void>("strata_start_managed", { id, set, ctx }),
+  magnitudeInstall: () => invoke<string>("magnitude_install"),
+  magnitudeRemove: () => invoke<void>("magnitude_remove"),
+  magnitudeStatus: () => invoke<MagnitudeStatus>("magnitude_status"),
+  magnitudeStart: () => invoke<void>("magnitude_start"),
+  magnitudeStop: () => invoke<void>("magnitude_stop"),
   mediaModels: () => invoke<MediaModel[]>("media_models"),
   mediaDownload: (id: string, quant: string) => invoke<string>("media_download", { id, quant }),
   sdStart: (id: string, quant: string) => invoke<void>("sd_start", { id, quant }),

@@ -20,6 +20,7 @@ use openmodel_core::{
     hf::{HfClient, HfModel, RepoListing},
     library::{self, LocalModel},
     llm::{self, ChatEvent, Endpoint},
+    magnitude::{self, MagnitudeInstall},
     server::{find_free_port, ManagedServer, ServerState, ServerStatus},
     pyengine::{self, PyInstall, PyKind, Variant},
     strata::{self, StrataInstall},
@@ -65,6 +66,13 @@ pub struct AppState {
     jobs: Mutex<HashMap<String, CancellationToken>>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     http: reqwest::Client,
+    /// For Magnitude on 127.0.0.1: never routed through a system or environment
+    /// proxy, which would send local traffic out (or fail it).
+    local_http: reqwest::Client,
+    /// The Magnitude service this app started; empty when none runs or it was
+    /// started elsewhere (that one is never stopped from here). A tokio mutex
+    /// because stopping waits for the process while holding it.
+    magnitude: tokio::sync::Mutex<Option<tokio::process::Child>>,
     web: web::Web,
     jit: jit::Jit,
 }
@@ -458,6 +466,9 @@ struct Engines {
     /// Strata ships a package for this system.
     strata_available: bool,
     strata_data_dir: PathBuf,
+    magnitude: Option<MagnitudeInstall>,
+    /// Magnitude ships a package for this system.
+    magnitude_available: bool,
 }
 
 #[tauri::command]
@@ -471,6 +482,8 @@ async fn engines(state: State<'_, AppState>) -> Res<Engines> {
         strata: strata::installed(&s),
         strata_available: strata::platform().is_some(),
         strata_data_dir: strata::data_dir(&s),
+        magnitude: magnitude::installed(&s),
+        magnitude_available: magnitude::host_id().is_some(),
     })
 }
 
@@ -612,6 +625,143 @@ async fn strata_remove(state: State<'_, AppState>) -> Res<()> {
         state.llm.stop().await;
     }
     strata::remove(&i).map_err(errs)
+}
+
+// ---------------------------------------------------------------- magnitude
+
+#[tauri::command]
+fn magnitude_install(app: AppHandle, state: State<AppState>) -> String {
+    let s = state.settings();
+    spawn_job(&app, &state, "engine", move |cancel, progress, jid| async move {
+        let i = magnitude::install(&s, &cancel, &jid, &progress).await?;
+        Ok(vec![i.bin.display().to_string()])
+    })
+}
+
+/// Whether the slot holds a live child; a child that has exited is dropped from it.
+fn magnitude_alive(slot: &mut Option<tokio::process::Child>) -> bool {
+    let alive = slot.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+    if !alive {
+        *slot = None;
+    }
+    alive
+}
+
+/// Stop a service process and everything it started.
+async fn kill_tree(c: &mut tokio::process::Child) {
+    // Ask politely first so the service can shut its model runner down.
+    #[cfg(unix)]
+    if let Some(pid) = c.id() {
+        let _ = tokio::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status().await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), c.wait()).await;
+    }
+    // Killing only the launcher would leave its children (the model runner) holding the GPU.
+    #[cfg(windows)]
+    if let Some(pid) = c.id() {
+        let mut tk = tokio::process::Command::new("taskkill");
+        tk.args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).creation_flags(0x0800_0000);
+        let _ = tk.status().await;
+    }
+    let _ = c.kill().await;
+}
+
+/// Stop the service this app started; false when it started none. A service
+/// someone else started is never touched.
+async fn stop_magnitude(state: &AppState) -> bool {
+    let child = {
+        let mut slot = state.magnitude.lock().await;
+        let alive = magnitude_alive(&mut slot);
+        slot.take().filter(|_| alive)
+    };
+    match child {
+        Some(mut c) => {
+            kill_tree(&mut c).await;
+            true
+        }
+        None => false,
+    }
+}
+
+#[tauri::command]
+async fn magnitude_remove(state: State<'_, AppState>) -> Res<()> {
+    let s = state.settings();
+    if !magnitude::installed(&s).is_some_and(|i| i.managed) {
+        return Err("Magnitude has no copy installed by this app".into());
+    }
+    stop_magnitude(&state).await;
+    magnitude::remove(&s).map_err(errs)
+}
+
+#[derive(Serialize)]
+struct MagnitudeStatus {
+    running: bool,
+    /// This app started the service and it is still alive.
+    owned: bool,
+    models: Vec<String>,
+    url: String,
+}
+
+#[tauri::command]
+async fn magnitude_status(state: State<'_, AppState>) -> Res<MagnitudeStatus> {
+    let running = magnitude::healthy(&state.local_http).await;
+    let owned = magnitude_alive(&mut *state.magnitude.lock().await);
+    let models = if running { magnitude::models(&state.local_http).await.unwrap_or_default() } else { vec![] };
+    Ok(MagnitudeStatus { running, owned, models, url: magnitude::base_url() })
+}
+
+/// Start `magnitude serve` unless something already answers on its port.
+#[tauri::command]
+async fn magnitude_start(state: State<'_, AppState>) -> Res<()> {
+    let inst = magnitude::installed(&state.settings()).ok_or("Magnitude is not installed (Settings → Engines)")?;
+    {
+        // Held while deciding, so two clicks cannot start two services.
+        let mut slot = state.magnitude.lock().await;
+        if magnitude::healthy(&state.local_http).await {
+            return Ok(()); // already up: the user's own, or ours
+        }
+        if !magnitude_alive(&mut slot) {
+            let mut cmd = magnitude::serve_command(&inst.bin);
+            // Nothing reads the output here; a pipe nobody drains would stall the service.
+            cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+            *slot = Some(cmd.spawn().map_err(|e| format!("start {}: {e}", inst.bin.display()))?);
+        }
+    }
+    let t0 = std::time::Instant::now();
+    loop {
+        if magnitude::healthy(&state.local_http).await {
+            return Ok(());
+        }
+        let gone = {
+            let mut slot = state.magnitude.lock().await;
+            match slot.as_mut().map(|c| c.try_wait()) {
+                None => Some("was stopped".to_string()),
+                Some(Ok(Some(st))) => {
+                    *slot = None;
+                    Some(format!("exited ({st})"))
+                }
+                _ => None,
+            }
+        };
+        if let Some(why) = gone {
+            return Err(format!("Magnitude {why} before it became ready"));
+        }
+        if t0.elapsed() > Duration::from_secs(60) {
+            stop_magnitude(&state).await;
+            return Err("Magnitude did not become ready within 60 s".into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[tauri::command]
+async fn magnitude_stop(state: State<'_, AppState>) -> Res<()> {
+    if stop_magnitude(&state).await {
+        return Ok(());
+    }
+    if magnitude::healthy(&state.local_http).await {
+        return Err("Magnitude was started outside this app; stop it there".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1060,6 +1210,8 @@ pub fn run() {
         jobs: Mutex::new(HashMap::new()),
         sessions: Mutex::new(HashMap::new()),
         http: openmodel_core::http_client(),
+        local_http: reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(3)).build().expect("reqwest client"),
+        magnitude: tokio::sync::Mutex::new(None),
         web: web::Web::default(),
         jit: jit::Jit::default(),
     };
@@ -1115,6 +1267,11 @@ pub fn run() {
             strata_managed,
             strata_plan,
             strata_start_managed,
+            magnitude_install,
+            magnitude_remove,
+            magnitude_status,
+            magnitude_start,
+            magnitude_stop,
             server_status,
             server_logs,
             server_stop,
@@ -1143,6 +1300,8 @@ pub fn run() {
             tauri::async_runtime::block_on(async {
                 st.llm.stop().await;
                 st.sd.stop().await;
+                // Only the Magnitude service this app started; one the user runs stays up.
+                stop_magnitude(&st).await;
             });
         }
     });

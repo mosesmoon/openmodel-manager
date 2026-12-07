@@ -1,11 +1,54 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, gb, JitStatus, LlmEngine, LocalModel, PlanPreview, PyEngineInfo, PyKind } from "../api";
+import { api, gb, JitStatus, LlmEngine, LocalModel, MagnitudeStatus, PlanPreview, PyEngineInfo, PyKind } from "../api";
 import { useApp } from "../App";
+import { openExternal } from "../bridge";
 import { Key, useI18n } from "../i18n";
 import { SplitBar } from "./Models";
 import { Switch } from "./Settings";
 
 const CTX_CHOICES = [4096, 8192, 16384, 32768, 65536, 131072, 262144];
+
+/** Magnitude is one external service on a fixed port; this panel only starts/stops the copy we started and lists its models. */
+function MagnitudePanel() {
+  const { t } = useI18n();
+  const { fail } = useApp();
+  const [st, setSt] = useState<MagnitudeStatus | null>(null);
+  const [busy, setBusy] = useState<"start" | "stop" | null>(null);
+  const refresh = () => api.magnitudeStatus().then(setSt, () => {});
+  // Polls only while the panel is mounted, i.e. while Magnitude is the selected engine.
+  useEffect(() => {
+    refresh();
+    const id = setInterval(refresh, 5000);
+    return () => clearInterval(id);
+  }, []);
+  const act = (kind: "start" | "stop") => {
+    setBusy(kind);
+    (kind === "start" ? api.magnitudeStart() : api.magnitudeStop()).catch(fail).finally(() => { setBusy(null); refresh(); });
+  };
+  return (
+    <>
+      <div className="note">{t("run.mag_note")}</div>
+      <div className="small">
+        <span className={"dot " + (st?.running ? "ready" : "stopped")} />
+        {t(!st?.running ? "run.mag_stopped" : st.owned ? "run.mag_owned" : "run.mag_external")}
+      </div>
+      <div className="row">
+        {!st?.running && <button className="btn primary" disabled={busy === "start" || !st} onClick={() => act("start")}>{t("common.start")}</button>}
+        {st?.running && st.owned && <button className="btn" disabled={busy === "stop"} onClick={() => act("stop")}>{t("common.stop")}</button>}
+        {st && <button className="btn" onClick={() => openExternal(st.url).catch(fail)}>{t("run.mag_open")}</button>}
+      </div>
+      {busy === "start" && <div className="muted small">{t("run.mag_starting")}</div>}
+      {st?.running && !st.owned && <div className="muted small">{t("run.mag_external_note")}</div>}
+      {st?.running && (
+        <div className="stack" style={{ gap: 4 }}>
+          <div className="small muted">{t("run.mag_models")}</div>
+          {st.models.length === 0 && <div className="muted small">{t("run.mag_no_models")}</div>}
+          {st.models.map((m) => <div key={m} className="mono small ellipsis" title={m}>{m}</div>)}
+        </div>
+      )}
+    </>
+  );
+}
 
 export default function Run() {
   const { t } = useI18n();
@@ -19,14 +62,15 @@ export default function Run() {
   const [preview, setPreview] = useState<PlanPreview | null>(null);
   const [planErr, setPlanErr] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
-  const [engine, setEngine] = useState<LlmEngine>("llama");
+  const [engine, setEngine] = useState<LlmEngine | "magnitude">("llama");
   const [hasStrata, setHasStrata] = useState(false);
+  const [hasMag, setHasMag] = useState(false);
   const [py, setPy] = useState<PyEngineInfo[]>([]);
   const [hfModel, setHfModel] = useState("");
   const logRef = useRef<HTMLPreElement>(null);
 
   useEffect(() => {
-    api.engines().then((e) => setHasStrata(!!e.strata), () => {});
+    api.engines().then((e) => { setHasStrata(!!e.strata); setHasMag(!!e.magnitude); }, () => {});
     api.pyEngines().then(setPy, () => {});
     api.library().then((l) => {
       setModels(l);
@@ -52,7 +96,7 @@ export default function Run() {
         setPreview(p);
         setPlanErr(null);
         if (custom === null) setCustom(p.saved_custom_args);
-        if (custom === null) setEngine((cur) => (cur === "vllm" || cur === "mlx" ? cur : p.strata_supported && hasStrata ? "strata" : "llama"));
+        if (custom === null) setEngine((cur) => (cur === "vllm" || cur === "mlx" || cur === "magnitude" ? cur : p.strata_supported && hasStrata ? "strata" : "llama"));
       }, (e) => { setPreview(null); setPlanErr(String(e)); });
     }, 250);
     return () => clearTimeout(id);
@@ -66,7 +110,9 @@ export default function Run() {
   }, [logs.length]);
 
   const pyMode = engine === "vllm" || engine === "mlx";
+  const mag = engine === "magnitude";
   const start = () => {
+    if (engine === "magnitude") return;
     setStarting(true);
     if (pyMode) {
       api.pyEngineStart(engine as PyKind, hfModel, engine === "vllm" ? ctx : null).then(() => {}, fail).finally(() => setStarting(false));
@@ -76,7 +122,7 @@ export default function Run() {
   };
   const running = llm?.state === "ready" || llm?.state === "starting" || starting;
   const strata = engine === "strata";
-  const plan = strata || pyMode ? undefined : preview?.plan;
+  const plan = strata || pyMode || mag ? undefined : preview?.plan;
   const mine = llm?.model && llm.model === (pyMode ? hfModel.trim() : path);
   const pyInfo = (k: PyKind) => py.find((x) => x.kind === k);
   const pyLabel = (k: PyKind) => {
@@ -93,14 +139,16 @@ export default function Run() {
         <div className="card stack">
           <label className="field">
             <span>{t("run.engine")}</span>
-            <select value={engine} onChange={(e) => setEngine(e.target.value as LlmEngine)}>
+            <select value={engine} onChange={(e) => setEngine(e.target.value as LlmEngine | "magnitude")}>
               <option value="llama">llama.cpp</option>
               <option value="strata" disabled={!hasStrata}>Strata{hasStrata ? "" : ` — ${t("run.strata_missing")}`}</option>
+              <option value="magnitude" disabled={!hasMag}>Magnitude{hasMag ? "" : ` — ${t("run.magnitude_missing")}`}</option>
               {(["vllm", "mlx"] as PyKind[]).map((k) => (
                 <option key={k} value={k} disabled={!pyInfo(k)?.installed || !!pyInfo(k)?.unsupported}>{pyInfo(k)?.name ?? k}{pyLabel(k)}</option>
               ))}
             </select>
           </label>
+          {mag ? <MagnitudePanel /> : <>
           {pyMode ? (
             <label className="field">
               <span>{t("run.hf_model")}</span>
@@ -144,6 +192,7 @@ export default function Run() {
             )}
             {llm?.state === "ready" && <button className="btn" onClick={() => go("chat")}>{t("nav.chat")}</button>}
           </div>
+          </>}
           <div className="jit stack" style={{ gap: 4 }}>
             <div className="row">
               <Switch on={settings.jit_api} label={t("run.jit")} onChange={(v) => saveSettings({ ...settings, jit_api: v }).catch(fail)} />

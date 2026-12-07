@@ -188,6 +188,27 @@ function EnginesCard({ backend, setBackend }: { backend: Backend | null; setBack
           </div>
         )}
       </div>
+      <div className="stack" style={{ gap: 6 }}>
+        <div className="row">
+          <b className="grow">Magnitude</b>
+          {eng?.magnitude_available && !eng.magnitude && (
+            <button className="btn sm primary" onClick={() => api.magnitudeInstall().then((id) => track(id, "Magnitude", () => load()), fail)}>{t("settings.install")}</button>
+          )}
+        </div>
+        <div className="muted small">{t("settings.magnitude_hint")}</div>
+        {eng && !eng.magnitude_available && <div className="muted small">{t("settings.magnitude_unavailable")}</div>}
+        {eng && eng.magnitude_available && !eng.magnitude && <div className="muted small">{t("common.none")}</div>}
+        {eng?.magnitude && (
+          <div className="row small">
+            <span>{eng.magnitude.managed ? (eng.magnitude.version ?? "") : t("settings.magnitude_external")}</span>
+            <span className="muted mono ellipsis grow" title={eng.magnitude.bin}>{eng.magnitude.bin}</span>
+            {eng.magnitude.managed && <>
+              <button className="btn sm" onClick={() => api.magnitudeInstall().then((id) => track(id, "Magnitude", () => load()), fail)}>{t("settings.update")}</button>
+              <button className="btn sm danger" onClick={() => api.magnitudeRemove().then(load, fail)}>{t("common.remove")}</button>
+            </>}
+          </div>
+        )}
+      </div>
       <PyEngines />
     </div>
   );
