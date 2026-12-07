@@ -26,6 +26,12 @@ pub struct ModelShape {
     pub expert_count: u64,
     pub expert_used: u64,
     pub mmproj_bytes: u64,
+    /// Compute buffer on top of [`COMPUTE_OVERHEAD`], for architectures that need far more.
+    #[serde(default)]
+    pub compute_bytes: u64,
+    /// Layer evaluations per token when some layers run more than once; 0 means one per layer.
+    #[serde(default)]
+    pub layer_evals: u64,
 }
 
 impl ModelShape {
@@ -60,6 +66,8 @@ impl ModelShape {
             expert_count: s.expert_count,
             expert_used: s.expert_used_count,
             mmproj_bytes,
+            compute_bytes: arch_compute_bytes(&s.arch),
+            layer_evals: arch_layer_evals(&s.arch),
         }
     }
 }
@@ -212,6 +220,25 @@ pub struct Plan {
 }
 
 const COMPUTE_OVERHEAD: u64 = 600 * MIB;
+
+/// Extra compute buffer llama.cpp reserves for an architecture, beyond
+/// [`COMPUTE_OVERHEAD`]. Inkling 2's looped graph reserved 4.95 to 5.86 GiB at
+/// 8K to 131K context (b13056, CUDA), almost independent of batch size.
+pub fn arch_compute_bytes(arch: &str) -> u64 {
+    match arch {
+        "inkling2_loop" => 4800 * MIB,
+        _ => 0,
+    }
+}
+
+/// Layer evaluations per token for looped architectures (0: one per layer).
+/// Inkling 2 Mini runs layers 6 to 17 three times: 48 evaluations from 24 layers.
+pub fn arch_layer_evals(arch: &str) -> u64 {
+    match arch {
+        "inkling2_loop" => 48,
+        _ => 0,
+    }
+}
 const GPU_EFF: f64 = 0.65;
 const CPU_EFF: f64 = 0.55;
 const AUTO_CTX: &[u64] = &[8192, 16384, 32768, 65536];
@@ -230,7 +257,7 @@ struct Placement {
 fn place(shape: &ModelShape, m: &Machine, kv: u64, mmproj: u64) -> Placement {
     let n = shape.layers();
     let budget = m.vram_bytes.saturating_sub(m.vram_reserve);
-    let fixed = COMPUTE_OVERHEAD + mmproj;
+    let fixed = COMPUTE_OVERHEAD + shape.compute_bytes + mmproj;
     if m.vram_bytes == 0 || budget <= fixed {
         return Placement { gpu_layers: 0, n_cpu_moe: 0, gpu_weights: 0, gpu_kv: 0 };
     }
@@ -308,6 +335,10 @@ fn evaluate(shape: &ModelShape, m: &Machine, ctx: u64, kv_type: KvType, mmproj: 
     }
     t += (cpu_active * (1.0 - disk_share) + cpu_kv as f64 * 0.5) / (m.ram_bandwidth_gbs.max(1.0) * gbs * CPU_EFF);
     t += cpu_active * disk_share / m.disk_read_bps.max(1) as f64;
+    // Looped layers are read once per pass.
+    if shape.layer_evals > shape.layers() {
+        t *= shape.layer_evals as f64 / shape.layers().max(1) as f64;
+    }
     let tps = if t > 0.0 { 1.0 / t } else { 0.0 };
     Numbers { p, kv, ram: in_ram, disk, tps }
 }
@@ -588,6 +619,8 @@ mod tests {
             expert_count: 0,
             expert_used: 0,
             mmproj_bytes: 0,
+            compute_bytes: 0,
+            layer_evals: 0,
         }
     }
 
@@ -653,6 +686,24 @@ mod tests {
         assert!(p.n_cpu_moe > 0 && p.n_cpu_moe < shape.layers());
         assert!(p.args.contains(&"--n-cpu-moe".to_string()));
         assert!(p.est_tps > 10.0, "MoE with experts in RAM should still be usable: {}", p.est_tps);
+    }
+
+    #[test]
+    fn looped_architecture_costs_compute_buffer_and_speed() {
+        let opts = PlanOptions { ctx: Some(8192), ..Default::default() };
+        let plain = plan(&dense(24, 0.4), &gpu(12), &opts);
+        assert_eq!(plain.gpu_layers, 24);
+        // Twice the layer evaluations per token: half the speed, same placement.
+        let mut looped = dense(24, 0.4);
+        looped.layer_evals = 48;
+        let p = plan(&looped, &gpu(12), &opts);
+        assert_eq!(p.gpu_layers, 24);
+        assert!((p.est_tps * 2.0 - plain.est_tps).abs() < plain.est_tps * 0.01, "{} vs {}", p.est_tps, plain.est_tps);
+        // The larger compute buffer takes VRAM away from the layers.
+        looped.compute_bytes = arch_compute_bytes("inkling2_loop");
+        assert!(plan(&looped, &gpu(12), &opts).gpu_layers < 24);
+        assert_eq!(arch_compute_bytes("llama"), 0);
+        assert_eq!(arch_layer_evals("llama"), 0);
     }
 
     #[test]

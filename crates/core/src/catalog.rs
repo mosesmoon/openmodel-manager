@@ -48,6 +48,9 @@ pub struct CatalogModel {
     /// Known download sizes in GB (overrides the bits-per-weight estimate).
     #[serde(default)]
     pub size_gb: BTreeMap<String, f64>,
+    /// GGUF architecture name, when planning needs it (see `tiering::arch_compute_bytes` and `arch_layer_evals`).
+    #[serde(default)]
+    pub arch: Option<String>,
     /// ISO country code of the developer ("CN", "US", "FR", ...).
     #[serde(default)]
     pub origin: Option<String>,
@@ -132,6 +135,8 @@ impl CatalogModel {
             expert_count: self.experts.unwrap_or(0),
             expert_used: self.experts_used.unwrap_or(0),
             mmproj_bytes: if self.vision { 900 * crate::config::MIB } else { 0 },
+            compute_bytes: self.arch.as_deref().map(crate::tiering::arch_compute_bytes).unwrap_or(0),
+            layer_evals: self.arch.as_deref().map(crate::tiering::arch_layer_evals).unwrap_or(0),
         }
     }
 }
@@ -175,5 +180,10 @@ mod tests {
         assert_eq!(s.kv_layers, 10);
         let dense = c.find("qwen3.6-27b").unwrap().shape("Q4_K_M");
         assert!(!dense.is_moe());
+        assert_eq!(dense.compute_bytes, 0);
+        let looped = c.find("inkling-2-mini").unwrap().shape("Q4_K_M");
+        assert_eq!(looped.kv_layers, 8, "global layers 5 and 23 once, 11 and 17 on each of 3 passes");
+        assert!(looped.compute_bytes > 4 * crate::config::GIB);
+        assert_eq!(looped.layer_evals, 48);
     }
 }

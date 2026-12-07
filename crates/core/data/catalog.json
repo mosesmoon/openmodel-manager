@@ -3,6 +3,7 @@
  "models": [
   {
    "id": "inkling-2-mini",
+   "arch": "inkling2_loop",
    "name": "Inkling 2 Mini",
    "repo": "bartowski/Inkling-2-Mini-GGUF",
    "release": "2026-11",
