@@ -26,9 +26,10 @@ pub struct ModelShape {
     pub expert_count: u64,
     pub expert_used: u64,
     pub mmproj_bytes: u64,
-    /// Compute buffer on top of [`COMPUTE_OVERHEAD`], for architectures that need far more.
+    /// Extra GPU compute buffer per layer whose experts are kept in RAM (index = layer).
+    /// Empty for most architectures.
     #[serde(default)]
-    pub compute_bytes: u64,
+    pub cpu_moe_compute: Vec<u64>,
     /// Layer evaluations per token when some layers run more than once; 0 means one per layer.
     #[serde(default)]
     pub layer_evals: u64,
@@ -66,7 +67,7 @@ impl ModelShape {
             expert_count: s.expert_count,
             expert_used: s.expert_used_count,
             mmproj_bytes,
-            compute_bytes: arch_compute_bytes(&s.arch),
+            cpu_moe_compute: arch_cpu_moe_compute(&s.arch, s.layer_bytes.len()),
             layer_evals: arch_layer_evals(&s.arch),
         }
     }
@@ -221,13 +222,15 @@ pub struct Plan {
 
 const COMPUTE_OVERHEAD: u64 = 600 * MIB;
 
-/// Extra compute buffer llama.cpp reserves for an architecture, beyond
-/// [`COMPUTE_OVERHEAD`]. Inkling 2's looped graph reserved 4.95 to 5.86 GiB at
-/// 8K to 131K context (b13056, CUDA), almost independent of batch size.
-pub fn arch_compute_bytes(arch: &str) -> u64 {
-    match arch {
-        "inkling2_loop" => 4800 * MIB,
-        _ => 0,
+/// Extra GPU compute buffer llama.cpp reserves per layer whose experts stay in
+/// RAM (`--n-cpu-moe`). Measured on Inkling 2 Mini with b13056 and CUDA at 32K
+/// context: 372 MiB with every expert on the GPU, 1238 MiB with the first 8
+/// layers' experts in RAM, 4406 MiB with 16, 5186 MiB with 20 or 24. That is about
+/// 400 MiB for each looped layer (6 to 17) and next to nothing for the others.
+pub fn arch_cpu_moe_compute(arch: &str, layers: usize) -> Vec<u64> {
+    match (arch, layers) {
+        ("inkling2_loop", 24) => (0..24).map(|i| if (6..18).contains(&i) { 400 * MIB } else { 0 }).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -252,30 +255,41 @@ struct Placement {
     n_cpu_moe: u64,
     gpu_weights: u64,
     gpu_kv: u64,
+    /// Architecture-specific compute buffer on the GPU (see [`arch_cpu_moe_compute`]).
+    gpu_compute: u64,
 }
 
 fn place(shape: &ModelShape, m: &Machine, kv: u64, mmproj: u64) -> Placement {
     let n = shape.layers();
+    let none = Placement { gpu_layers: 0, n_cpu_moe: 0, gpu_weights: 0, gpu_kv: 0, gpu_compute: 0 };
     let budget = m.vram_bytes.saturating_sub(m.vram_reserve);
-    let fixed = COMPUTE_OVERHEAD + shape.compute_bytes + mmproj;
+    let fixed = COMPUTE_OVERHEAD + mmproj;
     if m.vram_bytes == 0 || budget <= fixed {
-        return Placement { gpu_layers: 0, n_cpu_moe: 0, gpu_weights: 0, gpu_kv: 0 };
+        return none;
     }
     let budget = budget - fixed;
     if shape.total_bytes + kv <= budget {
-        return Placement { gpu_layers: n, n_cpu_moe: 0, gpu_weights: shape.total_bytes, gpu_kv: kv };
+        return Placement { gpu_layers: n, n_cpu_moe: 0, gpu_weights: shape.total_bytes, gpu_kv: kv, gpu_compute: 0 };
     }
     if shape.is_moe() {
         let mut on_gpu = shape.total_bytes + kv;
+        let mut compute = 0;
         for (i, e) in shape.layer_expert_bytes.iter().enumerate() {
             on_gpu -= e;
-            if on_gpu <= budget {
-                return Placement { gpu_layers: n, n_cpu_moe: i as u64 + 1, gpu_weights: on_gpu - kv, gpu_kv: kv };
+            compute += shape.cpu_moe_compute.get(i).copied().unwrap_or(0);
+            if on_gpu + compute <= budget {
+                return Placement { gpu_layers: n, n_cpu_moe: i as u64 + 1, gpu_weights: on_gpu - kv, gpu_kv: kv, gpu_compute: compute };
             }
         }
     }
     // Dense split: llama.cpp offloads the last N layers; the output head goes
-    // with them, the embeddings stay on the CPU.
+    // with them, the embeddings stay on the CPU. The per-layer compute extra is
+    // not measured for this case, so all of it is set aside.
+    let compute: u64 = shape.cpu_moe_compute.iter().sum();
+    if budget <= compute {
+        return none;
+    }
+    let budget = budget - compute;
     let kv_per_layer = kv.checked_div(n).unwrap_or(0);
     let mut used = shape.other_bytes / 2;
     let mut layers = 0;
@@ -287,9 +301,9 @@ fn place(shape: &ModelShape, m: &Machine, kv: u64, mmproj: u64) -> Placement {
         layers += 1;
     }
     if layers == 0 {
-        return Placement { gpu_layers: 0, n_cpu_moe: 0, gpu_weights: 0, gpu_kv: 0 };
+        return none;
     }
-    Placement { gpu_layers: layers, n_cpu_moe: 0, gpu_weights: used - kv_per_layer * layers, gpu_kv: kv_per_layer * layers }
+    Placement { gpu_layers: layers, n_cpu_moe: 0, gpu_weights: used - kv_per_layer * layers, gpu_kv: kv_per_layer * layers, gpu_compute: compute }
 }
 
 struct Numbers {
@@ -471,7 +485,7 @@ pub fn plan(shape: &ModelShape, m: &Machine, o: &PlanOptions) -> Plan {
         ctx,
         gpu_layers: n.p.gpu_layers,
         n_cpu_moe: n.p.n_cpu_moe,
-        gpu_bytes: n.p.gpu_weights + n.p.gpu_kv,
+        gpu_bytes: n.p.gpu_weights + n.p.gpu_kv + n.p.gpu_compute,
         ram_bytes: n.ram,
         disk_bytes: n.disk,
         kv_bytes: n.kv,
@@ -619,9 +633,13 @@ mod tests {
             expert_count: 0,
             expert_used: 0,
             mmproj_bytes: 0,
-            compute_bytes: 0,
+            cpu_moe_compute: Vec::new(),
             layer_evals: 0,
         }
+    }
+
+    fn big_kv(o: &PlanOptions) -> KvType {
+        o.kv_type
     }
 
     fn gpu(vram_gb: u64) -> Machine {
@@ -699,11 +717,28 @@ mod tests {
         let p = plan(&looped, &gpu(12), &opts);
         assert_eq!(p.gpu_layers, 24);
         assert!((p.est_tps * 2.0 - plain.est_tps).abs() < plain.est_tps * 0.01, "{} vs {}", p.est_tps, plain.est_tps);
-        // The larger compute buffer takes VRAM away from the layers.
-        looped.compute_bytes = arch_compute_bytes("inkling2_loop");
-        assert!(plan(&looped, &gpu(12), &opts).gpu_layers < 24);
-        assert_eq!(arch_compute_bytes("llama"), 0);
+        assert!(arch_cpu_moe_compute("llama", 24).is_empty());
         assert_eq!(arch_layer_evals("llama"), 0);
+    }
+
+    #[test]
+    fn looped_moe_pays_compute_only_for_experts_kept_in_ram() {
+        let c = crate::catalog::Catalog::embedded();
+        let shape = c.find("inkling-2-mini").unwrap().shape("Q4_K_M");
+        let opts = PlanOptions { ctx: Some(32768), ..Default::default() };
+        // Everything fits on a 32 GB card: no extra buffer.
+        let big = plan(&shape, &gpu(32), &opts);
+        assert_eq!(big.n_cpu_moe, 0);
+        let weights_and_kv = shape.total_bytes + kv_bytes(&shape, 32768, big_kv(&opts));
+        assert_eq!(big.gpu_bytes, weights_and_kv);
+        // On 12 GB the experts of looped layers go to RAM and each costs compute buffer.
+        let small = plan(&shape, &gpu(12), &opts);
+        assert!(small.n_cpu_moe > 6);
+        let mut plain = shape.clone();
+        plain.cpu_moe_compute.clear();
+        let without = plan(&plain, &gpu(12), &opts);
+        assert!(small.n_cpu_moe > without.n_cpu_moe, "{} vs {}", small.n_cpu_moe, without.n_cpu_moe);
+        assert!(small.gpu_bytes <= 12 * GIB - GIB / 2 - COMPUTE_OVERHEAD);
     }
 
     #[test]
