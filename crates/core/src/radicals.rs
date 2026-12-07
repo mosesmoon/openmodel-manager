@@ -3,7 +3,10 @@
 //! PDF fonts often map common characters to the Kangxi Radicals and CJK Radicals
 //! Supplement blocks, so extracted text looks right but does not match what a person
 //! would type. Data: Unicode Character Database, `EquivalentUnifiedIdeograph.txt`
-//! (Unicode License v3). Sorted by the first column.
+//! (version 18.0.0). Sorted by the first column.
+//!
+//! © 2026 Unicode, Inc. Used under the Unicode License v3,
+//! <https://www.unicode.org/license.txt>.
 
 const TABLE: [(u16, u16); 314] = [
     (0x2E81, 0x5382), (0x2E82, 0x4E5B), (0x2E83, 0x4E5A), (0x2E84, 0x4E59), (0x2E85, 0x4EBB), (0x2E86, 0x5182),
