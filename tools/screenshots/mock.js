@@ -269,6 +269,7 @@
     chat_send: chatSend,
     agent_send: agentSend,
     chat_list: ({ mode }) => state.chats.filter((c) => !mode || c.mode === mode).map(({ history, items, ...meta }) => meta).sort((a, b) => b.updated - a.updated),
+    dir_exists: () => true,
     chat_load: ({ id }) => {
       const c = state.chats.find((x) => x.id === id);
       if (!c) throw new Error("not found");

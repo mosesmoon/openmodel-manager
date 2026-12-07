@@ -359,4 +359,16 @@ mod tests {
         save(&t.0, false, rec(ChatMode::Chat, vec![])).unwrap();
         assert!(!t.0.join("chats").exists());
     }
+
+    #[test]
+    fn oversized_record_is_rejected() {
+        let t = Tmp::new();
+        let big = "x".repeat(MAX_RECORD_BYTES + 1);
+        let r = rec(ChatMode::Chat, vec![json!({"role": "user", "content": big})]);
+        let id = r.id.clone();
+        assert!(save(&t.0, true, r).is_err());
+        let dir = t.0.join("chats");
+        assert!(!dir.join(format!("{id}.json")).exists());
+        assert!(!dir.join(format!("{id}.json.tmp")).exists());
+    }
 }

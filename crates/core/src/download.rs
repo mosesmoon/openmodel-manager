@@ -269,12 +269,9 @@ mod tests {
         let dest = dir.path().join("b.bin");
         let cancel = CancellationToken::new();
         let c2 = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            c2.cancel();
-        });
+        // Cancel from the progress callback: fires once the first bytes are in the .part file.
         let item = DownloadItem { url: format!("{base}/b.bin"), dest: dest.clone(), size: None };
-        let err = download_one(&reqwest::Client::new(), &item, &[], &cancel, &|_, _| {}).await.unwrap_err();
+        let err = download_one(&reqwest::Client::new(), &item, &[], &cancel, &|_, _| c2.cancel()).await.unwrap_err();
         assert!(err.is::<Cancelled>());
         assert!(!dest.exists());
         assert!(part_path(&dest).exists());

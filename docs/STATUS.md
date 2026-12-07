@@ -1,6 +1,6 @@
 # 進度與下一步
 
-最後更新：2026-11-02
+最後更新：2026-12-07
 
 ## 已完成（`crates/core`）
 
@@ -22,7 +22,7 @@
 | `agent` | 工作資料夾沙箱（解析 `..` 與 symlink 後判斷）、11 個工具的 schema、資料夾外讀寫與 `run_command` / `delete_path` 一律詢問 | 5 |
 | `library` | 掃描本機模型（分卷只列一次、自動配對 mmproj）、登記外部模型（不複製、移除時不刪檔） | 1 |
 | `net` | 偵測有連線的 IPv4 網卡（排除 loopback 與 169.254）；伺服器一律只聽 127.0.0.1，勾選的網卡由 TCP 轉接到同一個 port。設定的 API key 經環境變數交給 llama.cpp（`LLAMA_API_KEY`）、vLLM（`VLLM_API_KEY`）、Strata（`--api-key-env`）；MLX 無驗證。已實測 llama-server 的 key（無 key／錯 key 401、正確 200）與經 LAN IP 轉接連線 | 2 |
-| `jit`（app） | OpenAI API 閘道：一律佔用設定的連接埠（127.0.0.1 與勾選的網卡），模型伺服器改用下一個空的連接埠且只聽 127.0.0.1。回應 `GET /v1`、`/v1/models`、`/v1/models/{id}`、`/props`，其他 `/v1/*` 轉給模型（串流照轉）；檢查 API key。JIT 開啟時列出全部已下載模型並在呼叫時掛載，GPU 剩餘 VRAM 放得下（`nvidia-smi`）就並存，否則先停掉已載入的模型。已實測：JIT 關／開、未知模型、按需載入 Gemma 4 26B（約 12 秒）、串流、`/props`、API key 401／200 | 2 |
+| `jit`（app） | OpenAI API 閘道：一律佔用設定的連接埠（127.0.0.1 與勾選的網卡），模型伺服器改用下一個空的連接埠且只聽 127.0.0.1。回應 `GET /v1`、`/v1/models`、`/v1/models/{id}`、`/props`，其他 `/v1/*` 轉給模型（串流照轉）；檢查 API key。JIT 開啟時列出全部已下載模型並在呼叫時掛載，規劃所用的顯示卡剩餘 VRAM 放得下就並存（NVIDIA 用 `nvidia-smi`、Linux 的 AMD／Intel 用 sysfs；共用記憶體的機器看可用記憶體），否則先停掉已載入的模型。已實測：JIT 關／開、未知模型、按需載入 Gemma 4 26B（約 12 秒）、串流、`/props`、API key 401／200 | 2 |
 | `llm` | OpenAI 相容串流（SSE，含 `reasoning_content`、分段 tool call、usage / tok/s）；工具迴圈（拒絕的工具以結果回報給模型、可取消）；`/models` 列表；本機與遠端 endpoint 共用 | 3 |
 | `anthropic` | Anthropic Messages API（raw HTTP，`anthropic-version: 2026-10-21`）：把 OpenAI 形狀的對話轉成 Messages 格式（system、圖片、`tool_use`／`tool_result` 合併）、解析 SSE（text／thinking／signature／`input_json_delta`／usage／錯誤）；每輪的原始內容區塊存在訊息的 `_anthropic` 欄位、下一輪原樣送回；新模型開 adaptive thinking（summarized）與 `fallbacks: "default"`。設定頁「AI 服務供應商」：Anthropic、OpenAI、Google AI Studio、xAI、NVIDIA NIM、自訂 OpenAI 相容。訂閱登入（ChatGPT／Codex、Claude OAuth）不做：目前做法都要冒用官方 CLI 身分 | 4 |
 
@@ -49,7 +49,7 @@
 - SBOM：syft 產生 SPDX 與 CycloneDX JSON，涵蓋 Cargo.lock 與 app/package-lock.json。
 - 版本標籤的打包：`actions/attest-build-provenance` 與 `actions/attest-sbom` 為每個安裝檔簽署來源證明。
 - 2026-11-02 本機掃描：`zip` 2.6.1 有 RUSTSEC-2026-0367／0368／0369，已升級到 9.2.2；解壓縮時另外遮掉 setuid／setgid／sticky 位元。之後 Rust 與 npm 均為 0 個漏洞；剩 5 個 Tauri Linux 相依的 unmaintained／unsound 警告。
-- 雲端尚未實際跑過這兩個新流程。
+- 這兩個流程已在每個 Beta 標籤上執行並通過。
 
 ## 尚未驗證（需要使用者在測試機上跑）
 
@@ -84,6 +84,4 @@ openmodel serve <models_dir>/unsloth__gpt-oss-20b-GGUF/gpt-oss-20b-Q4_K_M.gguf -
 ## 下一步
 
 1. **實機試用桌面程式**：安裝引擎 → 下載模型 → 執行 → 對話 / Agent；畫圖與影片需要 sd.cpp 引擎與模型。
-2. 對話訊息目前以純文字顯示；加 Markdown 與程式碼區塊渲染。對話紀錄尚未存檔。
-3. **CI**：`ci.yml` 已加上前端建置、Linux WebKit 套件與三平台 `tauri build`（上傳安裝檔為 artifact），尚未在 GitHub 上實際跑過。
-4. Phase 2：computer use（`xcap` + `enigo`）、附件解析（PDF / DOCX / PPTX / XLSX）、LTX-2.3 與 MiniMax-H3 影片模型（元件參數待確認）。
+2. Phase 2：computer use（`xcap` + `enigo`）、附件解析（PDF / DOCX / PPTX / XLSX）、LTX-2.3 與 MiniMax-H3 影片模型（元件參數待確認）。

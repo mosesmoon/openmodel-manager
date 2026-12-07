@@ -207,6 +207,7 @@ export const api = {
   agentSend: (session: string, endpoint: Endpoint | null, messages: Message[], workspace: string) => invoke<Message[]>("agent_send", { session, endpoint, messages, workspace }),
   chatList: (mode?: ChatMode) => invoke<ChatMeta[]>("chat_list", { mode: mode ?? null }),
   chatLoad: (id: string) => invoke<ChatRecord>("chat_load", { id }),
+  dirExists: (path: string) => invoke<boolean>("dir_exists", { path }),
   chatSave: (record: ChatRecord) => invoke<void>("chat_save", { record }),
   chatDelete: (id: string) => invoke<void>("chat_delete", { id }),
   chatDeleteAll: () => invoke<void>("chat_delete_all"),

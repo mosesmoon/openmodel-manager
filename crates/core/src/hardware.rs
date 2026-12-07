@@ -260,9 +260,11 @@ impl HardwareReport {
 
 /// Live VRAM usage per GPU (bytes used, bytes total), for the stats panel and
 /// the JIT gateway. NVIDIA comes from nvidia-smi, AMD / Intel on Linux from
-/// sysfs; Windows AMD / Intel and macOS report nothing (no dependable counter
-/// without extra tools). Unified-memory GPUs are judged by free RAM instead,
-/// see [`second_model_fits`].
+/// sysfs and on Windows from the DXGI adapter counters (PowerShell CIM plus
+/// the DirectX / display-class registry, see [`parse_windows_vram`]); macOS
+/// reports nothing (no dependable counter without extra tools). Unified-memory
+/// GPUs (Windows: under 4 GiB dedicated) are left out and judged by free RAM
+/// instead, see [`second_model_fits`].
 pub fn live_vram() -> Vec<(String, u64, u64)> {
     #[allow(unused_mut)]
     let mut out: Vec<(String, u64, u64)> = run(
@@ -280,7 +282,48 @@ pub fn live_vram() -> Vec<(String, u64, u64)> {
     .unwrap_or_default();
     #[cfg(target_os = "linux")]
     out.extend(sysfs_vram(Path::new("/sys/class/drm"), &lspci_name));
+    // The PowerShell call costs ~0.4 s and this is polled, so machines where
+    // nvidia-smi already answered skip it (an NVIDIA card next to an AMD or
+    // Intel one is planned on the NVIDIA card anyway).
+    #[cfg(windows)]
+    if out.is_empty() {
+        out.extend(windows_vram_text().map(|t| parse_windows_vram(&t)).unwrap_or_default());
+    }
     out
+}
+
+/// PowerShell that prints one `A|luid|vendor|total|name` line per DXGI adapter
+/// (DirectX registry key: LUID, PCI vendor, name, dedicated bytes) and one
+/// `C|instance|bytes` line per `GPU Adapter Memory` counter instance (current
+/// dedicated usage). The raw CIM class is used on purpose: the formatted one
+/// takes over a second, the raw one ~0.1 s, and neither has localised names.
+/// Name and total prefer the display class key matched by PCI vendor+device,
+/// the very source `windows_gpus` reads, so the name equals the planning
+/// [`GpuInfo`] name (the DirectX `Description` is only the fallback). Stale
+/// DirectX keys of earlier boots have no counter and drop out when joined.
+#[cfg(windows)]
+const WINDOWS_VRAM_SCRIPT: &str = r#"
+$ErrorActionPreference='SilentlyContinue'
+$cls=@{}
+Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' |
+ ForEach-Object { $p = Get-ItemProperty $_.PSPath
+  if ($p.DriverDesc -and $p.MatchingDeviceId -match '(?i)ven_([0-9a-f]{4})&dev_([0-9a-f]{4})') {
+   $k = ('{0}{1}' -f $Matches[1],$Matches[2]).ToLower()
+   if (-not $cls.ContainsKey($k)) { $cls[$k] = @($p.DriverDesc, [int64]$p.'HardwareInformation.qwMemorySize') } } }
+Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\DirectX' |
+ ForEach-Object { $p = Get-ItemProperty $_.PSPath
+  if ($null -ne $p.AdapterLuid -and $p.Description) {
+   $k = '{0:x4}{1:x4}' -f $p.VendorId,$p.DeviceId
+   $name = $p.Description; $total = [int64]$p.DedicatedVideoMemory
+   if ($cls.ContainsKey($k)) { $name = $cls[$k][0]; if ($cls[$k][1] -gt 0) { $total = $cls[$k][1] } }
+   'A|{0:x16}|{1:x4}|{2}|{3}' -f [int64]$p.AdapterLuid,$p.VendorId,$total,$name } }
+Get-CimInstance Win32_PerfRawData_GPUPerformanceCounters_GPUAdapterMemory |
+ ForEach-Object { 'C|{0}|{1}' -f $_.Name,$_.DedicatedUsage }
+"#;
+
+#[cfg(windows)]
+fn windows_vram_text() -> Option<String> {
+    run("powershell", &["-NoProfile", "-NonInteractive", "-Command", WINDOWS_VRAM_SCRIPT])
 }
 
 /// Used / total VRAM of the AMD and Intel cards under a DRM sysfs directory
@@ -494,6 +537,61 @@ pub fn parse_windows_memory(text: &str) -> Vec<MemModule> {
             })
         })
         .collect()
+}
+
+/// Used / total VRAM of the Windows AMD (0x1002) and Intel (0x8086) adapters
+/// from the output of `WINDOWS_VRAM_SCRIPT` (`A|luid|vendor|total|name` and
+/// `C|instance|bytes` lines). Rules: an adapter needs a live counter (missing
+/// counter = unknown, not zero, so it is skipped); the software adapter
+/// (vendor 0x1414) never counts; adapters under 4 GiB dedicated are integrated
+/// carve-outs whose "dedicated" size says nothing about the shared pool, and
+/// `windows_gpus` marks them unified (judged by free RAM) too. NVIDIA is left
+/// to nvidia-smi so nothing is reported twice.
+pub fn parse_windows_vram(text: &str) -> Vec<(String, u64, u64)> {
+    parse_windows_vram_for(text, &[0x1002, 0x8086], 4 * crate::config::GIB)
+}
+
+fn parse_windows_vram_for(text: &str, vendors: &[u32], min_total: u64) -> Vec<(String, u64, u64)> {
+    // `luid_0x<high>_0x<low>_phys_<n>` -> (high << 32) | low
+    fn counter_luid(instance: &str) -> Option<u64> {
+        let rest = instance.trim().to_ascii_lowercase();
+        let rest = rest.strip_prefix("luid_0x")?;
+        let (high, rest) = rest.split_once("_0x")?;
+        let low = rest.split('_').next()?;
+        Some((u64::from_str_radix(high, 16).ok()? << 32) | u64::from_str_radix(low, 16).ok()?)
+    }
+    let mut used: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    for l in text.lines() {
+        let f: Vec<&str> = l.trim().splitn(3, '|').collect();
+        if f.len() == 3 && f[0] == "C" {
+            if let (Some(luid), Ok(v)) = (counter_luid(f[1]), f[2].trim().parse::<u64>()) {
+                let e = used.entry(luid).or_insert(0);
+                *e = e.saturating_add(v); // one instance per physical adapter node
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for l in text.lines() {
+        let f: Vec<&str> = l.trim().splitn(5, '|').collect();
+        if f.len() != 5 || f[0] != "A" {
+            continue;
+        }
+        let (Ok(luid), Ok(vendor), Ok(total)) = (
+            u64::from_str_radix(f[1].trim(), 16),
+            u32::from_str_radix(f[2].trim(), 16),
+            f[3].trim().parse::<u64>(),
+        ) else {
+            continue;
+        };
+        let name = f[4].trim();
+        if name.is_empty() || vendor == 0x1414 || !vendors.contains(&vendor) || total == 0 || total < min_total {
+            continue;
+        }
+        if let Some(u) = used.get(&luid) {
+            out.push((name.to_string(), (*u).min(total), total));
+        }
+    }
+    out
 }
 
 /// `system_profiler SPMemoryDataType` on Intel Macs (one block per DIMM slot).
@@ -1246,6 +1344,96 @@ Handle 0x0042, DMI type 17, 92 bytes\nMemory Device\n\tData Width: 64 bits\n\tSi
         fake_card(t.path(), "card1", "0x1002", Some(("-5", "")), Some("Bad both"));
         fake_card(t.path(), "card2", "garbage", Some(("1", "2")), Some("Bad vendor"));
         assert!(sysfs_vram(t.path(), &|_| None).is_empty());
+    }
+
+    const WIN_VRAM_SAMPLE: &str = "\
+A|0000000000100010|1414|0|Microsoft Basic Render Driver\n\
+A|0000000000018723|1002|2147483648|AMD Radeon(TM) Graphics\n\
+A|00000000000274cd|10de|12884901888|NVIDIA GeForce RTX 3080 Ti\n\
+A|000000004dfc4290|10de|12884901888|NVIDIA GeForce RTX 3080 Ti\n\
+A|0000000000a1b2c3|1002|17163091968|AMD Radeon RX 9070 XT\n\
+A|0000000000d4e5f6|8086|8589934592|Intel(R) Arc(TM) B580 Graphics\n\
+C|luid_0x00000000_0x00018723_phys_0|38952960\n\
+C|luid_0x00000000_0x4DFC4290_phys_0|7256866816\n\
+C|luid_0x00000000_0x00A1B2C3_phys_0|4000000000\n\
+C|luid_0x00000000_0x00D4E5F6_phys_0|1073741824\n\
+C|luid_0x00000000_0x00100010_phys_0|0\n";
+
+    #[test]
+    fn windows_vram_amd_intel_only() {
+        let v = parse_windows_vram(WIN_VRAM_SAMPLE);
+        // Software adapter, NVIDIA (nvidia-smi's job) and the 2 GiB iGPU carve-out are left out.
+        assert_eq!(
+            v,
+            vec![
+                ("AMD Radeon RX 9070 XT".to_string(), 4_000_000_000, 17_163_091_968),
+                ("Intel(R) Arc(TM) B580 Graphics".to_string(), 1_073_741_824, 8_589_934_592),
+            ]
+        );
+        // The name is what vram_of_gpu looks up.
+        assert_eq!(vram_of_gpu(&v, " amd radeon rx 9070 xt "), Some((4_000_000_000, 17_163_091_968)));
+    }
+
+    #[test]
+    fn windows_vram_filters_and_joins() {
+        // Vendor / size filters are parameters of the shared parser: NVIDIA joins by LUID,
+        // the software adapter never does, stale keys without a counter drop out.
+        let nv = parse_windows_vram_for(WIN_VRAM_SAMPLE, &[0x10de], 0);
+        assert_eq!(nv, vec![("NVIDIA GeForce RTX 3080 Ti".to_string(), 7_256_866_816, 12_884_901_888)]);
+        let soft = parse_windows_vram_for(WIN_VRAM_SAMPLE, &[0x1414], 0);
+        assert!(soft.is_empty());
+        let all_amd = parse_windows_vram_for(WIN_VRAM_SAMPLE, &[0x1002], 0);
+        assert_eq!(all_amd.len(), 2);
+        assert_eq!(all_amd[0], ("AMD Radeon(TM) Graphics".to_string(), 38_952_960, 2 << 30));
+    }
+
+    #[test]
+    fn windows_vram_missing_counter_and_garbage() {
+        // No counter for the adapter: unknown, not zero, so it is skipped.
+        let no_counter = "A|0000000000a1b2c3|1002|17163091968|AMD Radeon RX 9070 XT\n\
+                          C|luid_0x00000000_0x00000001_phys_0|5\n";
+        assert!(parse_windows_vram(no_counter).is_empty());
+        // Malformed lines are ignored, valid ones around them still count.
+        let messy = "\n\
+            A|nothex|1002|17163091968|Bad luid\n\
+            A|0000000000a1b2c3|1002|lots|Bad total\n\
+            A|0000000000a1b2c3|1002|17163091968|\n\
+            A|0000000000a1b2c3|1002\n\
+            A|0000000000a1b2c3|1002|17163091968|AMD Radeon RX 9070 XT\n\
+            C|luid_garbage|5\n\
+            C|luid_0x00000000_0x00A1B2C3_phys_0|lots\n\
+            C|luid_0x00000000_0x00A1B2C3_phys_0|123\n\
+            C|luid_0x00000000_0x00A1B2C3_phys_1|7\n\
+            Get-CimInstance : something went wrong\n\
+            C|only two\n";
+        assert_eq!(parse_windows_vram(messy), vec![("AMD Radeon RX 9070 XT".to_string(), 130, 17_163_091_968)]);
+        assert!(parse_windows_vram("").is_empty());
+        // A name may contain the separator; used is clamped to the total.
+        let odd = "A|0000000000000001|8086|8589934592|Intel | Arc\nC|luid_0x00000000_0x00000001_phys_0|9999999999\n";
+        assert_eq!(parse_windows_vram(odd), vec![("Intel | Arc".to_string(), 8_589_934_592, 8_589_934_592)]);
+    }
+
+    #[test]
+    fn windows_vram_crlf() {
+        let crlf = WIN_VRAM_SAMPLE.replace('\n', "\r\n");
+        assert_eq!(parse_windows_vram(&crlf), parse_windows_vram(WIN_VRAM_SAMPLE));
+        assert_eq!(parse_windows_vram(&crlf).len(), 2);
+    }
+
+    /// Live check against nvidia-smi on a machine with an NVIDIA card:
+    /// `cargo test -p openmodel-core windows_vram_live -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_vram_live() {
+        let t0 = std::time::Instant::now();
+        let text = windows_vram_text().expect("powershell");
+        println!("powershell call: {:?}", t0.elapsed());
+        println!("{text}");
+        println!("AMD/Intel (>= 4 GiB): {:?}", parse_windows_vram(&text));
+        println!("AMD/Intel (any size): {:?}", parse_windows_vram_for(&text, &[0x1002, 0x8086], 0));
+        println!("NVIDIA via counters: {:?}", parse_windows_vram_for(&text, &[0x10de], 0));
+        println!("NVIDIA via nvidia-smi: {:?}", live_vram());
     }
 
     #[test]

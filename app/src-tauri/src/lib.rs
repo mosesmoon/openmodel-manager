@@ -971,6 +971,11 @@ fn chat_load(id: String) -> Res<ChatRecord> {
 }
 
 #[tauri::command]
+fn dir_exists(path: String) -> bool {
+    std::path::Path::new(&path).is_dir()
+}
+
+#[tauri::command]
 fn chat_save(state: State<AppState>, record: ChatRecord) -> Res<()> {
     chatlog::save(&data_dir(), state.settings().save_chats, record).map_err(errs)
 }
@@ -1064,6 +1069,7 @@ pub fn run() {
             get_settings,
             chat_list,
             chat_load,
+            dir_exists,
             chat_save,
             chat_delete,
             chat_delete_all,

@@ -18,11 +18,16 @@ interface Props {
   workspace?: string;
   onPlan?: (steps: PlanStep[]) => void;
   toolbar?: React.ReactNode;
+  /** Agent: a saved conversation belongs to another existing folder; the parent switches and remounts us. */
+  onWorkspace?: (path: string, convId: string) => void;
+  /** Conversation to load once on mount (after such a switch); `onOpened` then clears it. */
+  openOnMount?: string;
+  onOpened?: () => void;
 }
 
 const newId = () => crypto.randomUUID();
 
-export default function ChatView({ mode, workspace, onPlan, toolbar }: Props) {
+export default function ChatView({ mode, workspace, onPlan, toolbar, onWorkspace, openOnMount, onOpened }: Props) {
   const { t, lang } = useI18n();
   const { settings, llm, fail } = useApp();
   // `session` keys streaming events and tool approvals; `convId` names the saved record.
@@ -137,13 +142,26 @@ export default function ChatView({ mode, workspace, onPlan, toolbar }: Props) {
     onPlan?.([]);
   };
 
-  const open = async (id: string) => {
+  // StrictMode runs effects twice; the ref keeps the mount-time load to once.
+  const mounted = useRef(false);
+  useEffect(() => {
+    if (mounted.current || !openOnMount) return;
+    mounted.current = true;
+    open(openOnMount, false).finally(() => onOpened?.());
+  }, []);
+
+  const open = async (id: string, mayswitch = true) => {
     if (busy || id === convId) return;
     let rec;
     try {
       rec = await api.chatLoad(id);
     } catch (e) {
       return fail(e);
+    }
+    // The remount that follows keeps a conversation within one folder; a gone folder falls back to the notice below.
+    if (mayswitch && mode === "agent" && onWorkspace && rec.workspace && rec.workspace !== workspace) {
+      const ok = await api.dirExists(rec.workspace).catch(() => false);
+      if (ok) return onWorkspace(rec.workspace, id);
     }
     const known = rec.source === "local" || settings.endpoints.some((x) => x.name === rec.source);
     const notes: Item[] = [];
