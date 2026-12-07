@@ -1,19 +1,23 @@
 //! Magnitude (github.com/magnitudedev/magnitude, Apache 2.0): a third-party
 //! inference engine that runs as one per-user service on a fixed port and
-//! manages its own models. We install its released CLI, start `magnitude
-//! serve` when it is not already serving, and talk to its HTTP API. Nothing
-//! of Magnitude's code is copied here.
+//! manages its own models. We install its released CLI-only package into
+//! Magnitude's own layout (`~/.magnitude/cli/<version>`, `current`, and the
+//! `magnitude` command), the same place its official install script uses,
+//! start `magnitude serve` when it is not already serving, and talk to its HTTP
+//! API. Nothing of Magnitude's code is copied here.
 //!
 //! About the download check: the archive and its SHA-256 both come from the
 //! same GitHub release (`magnitude-release.json`), so the check proves the
 //! download arrived intact and is the file the release lists. It does not
-//! prove who published it; trust rests on that repository. We never run
-//! Magnitude's install script, never change PATH and never write to its
-//! `~/.magnitude` folder.
+//! prove who published it; trust rests on that repository. On Windows the
+//! signed files must also carry a valid Authenticode signature from Magnitude.
+//! We never run Magnitude's install script and never change PATH, the registry
+//! or shell startup files. Only the `cli` folder and the command are ours to
+//! write or remove; models, settings and logs in `.magnitude` are left alone.
 
 use crate::config::Settings;
 use crate::download::{download_all, DownloadItem};
-use crate::engine::{exe_name, extract_archive, find_binary, Asset};
+use crate::engine::{extract_archive, Asset};
 use crate::ProgressFn;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -31,8 +35,8 @@ pub const PORT: u16 = 10100;
 const TAG_PREFIX: &str = "@magnitudedev/cli@";
 /// The release asset that lists every artifact with its size and SHA-256.
 const RELEASE_FILE: &str = "magnitude-release.json";
-/// Name of the manifest written next to an installed version.
-const MANIFEST: &str = "magnitude.json";
+/// Marker in `<engines>/magnitude` that says this app made the install.
+const MARKER: &str = "managed.json";
 
 /// One downloadable CLI archive, as the release file describes it.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,10 +54,11 @@ pub struct Artifact {
 /// A Magnitude CLI this app can start.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MagnitudeInstall {
-    /// Known only for installs made by this app; other copies are not run to ask.
+    /// What Magnitude's `current` names; None for a copy found on PATH or when `current` is unreadable.
     pub version: Option<String>,
+    /// The `magnitude` command this app runs (Windows: the launcher).
     pub bin: PathBuf,
-    /// Installed by this app under the engines folder (so it may update and remove it).
+    /// Installed by this app into Magnitude's CLI folder (so it may update and remove it).
     pub managed: bool,
 }
 
@@ -169,6 +174,56 @@ pub async fn latest(http: &reqwest::Client, s: &Settings) -> Result<Artifact> {
     Ok(find_latest(http, s).await?.0)
 }
 
+/// Where Magnitude's official CLI-only install keeps things on this machine,
+/// plus this app's own marker. Built from the environment in one place
+/// ([`Layout::from_env`]) so everything below can be tried against a temp dir.
+#[derive(Debug, Clone, PartialEq)]
+struct Layout {
+    /// `<home>/.magnitude/cli`: one folder per version, and `current`.
+    cli_root: PathBuf,
+    /// What gets run: the launcher in `%LOCALAPPDATA%\Programs\Magnitude CLI`
+    /// on Windows, the `<home>/.magnitude/bin/magnitude` link elsewhere.
+    command: PathBuf,
+    /// The Magnitude desktop app's executable (Windows); it already ships the command.
+    desktop_app: Option<PathBuf>,
+    /// `<engines>/magnitude/managed.json`: this app made the install.
+    marker: PathBuf,
+    /// Windows file set and launcher rules instead of the Unix ones.
+    windows: bool,
+}
+
+impl Layout {
+    /// None on Windows without a `local_app_data`, which the command lives under.
+    fn new(home: &Path, local_app_data: Option<&Path>, marker_dir: &Path, windows: bool) -> Option<Layout> {
+        let magnitude = home.join(".magnitude");
+        let (command, desktop_app) = if windows {
+            let programs = local_app_data?.join("Programs");
+            (programs.join("Magnitude CLI").join("magnitude.exe"), Some(programs.join("Magnitude").join("Magnitude.exe")))
+        } else {
+            (magnitude.join("bin").join("magnitude"), None)
+        };
+        Some(Layout { cli_root: magnitude.join("cli"), command, desktop_app, marker: marker_dir.join(MARKER), windows })
+    }
+
+    /// The real home folder and `LOCALAPPDATA`; None when they cannot be found.
+    fn from_env(s: &Settings) -> Option<Layout> {
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        Layout::new(&home_dir()?, local.as_deref(), &root(s), cfg!(windows))
+    }
+
+    fn desktop_present(&self) -> bool {
+        self.desktop_app.as_ref().is_some_and(|p| p.is_file())
+    }
+
+    /// This app installed it, the command is still there, and the desktop app
+    /// has not taken over the command since.
+    fn managed(&self) -> bool {
+        self.marker.is_file() && self.command.is_file() && !self.desktop_present()
+    }
+}
+
+/// `<engines>/magnitude`: holds only the marker now. Copies of the previous
+/// design (a folder per version) are cleaned up when found.
 fn root(s: &Settings) -> PathBuf {
     s.engines_dir.join("magnitude")
 }
@@ -177,67 +232,317 @@ fn home_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
 }
 
-/// This app's own copy: the newest `<engines>/magnitude/<version>/magnitude.json`
-/// whose executable is still there.
-fn managed_install(s: &Settings) -> Option<MagnitudeInstall> {
-    let mut all: Vec<(std::time::SystemTime, MagnitudeInstall)> = std::fs::read_dir(root(s))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let m = e.path().join(MANIFEST);
-            let t = std::fs::metadata(&m).and_then(|x| x.modified()).ok()?;
-            let mut i: MagnitudeInstall = serde_json::from_slice(&std::fs::read(&m).ok()?).ok()?;
-            if !i.bin.is_file() {
-                // The engines folder may have moved since the manifest was written.
-                i.bin = find_binary(&e.path(), "magnitude")?;
-            }
-            i.managed = true;
-            Some((t, i))
-        })
-        .collect();
-    all.sort_by_key(|e| std::cmp::Reverse(e.0));
-    all.into_iter().next().map(|(_, i)| i)
+fn random_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// Choose a Magnitude CLI from what was found, in order: this app's copy, the
-/// one on PATH, `<home>/.magnitude/bin`, and on Windows the per-user program
-/// folder. Nothing is run; `exists` says whether a path is a file.
-fn pick_installed(managed: Option<MagnitudeInstall>, on_path: Option<PathBuf>, home: Option<&Path>, local_app_data: Option<&Path>, windows: bool, exists: &dyn Fn(&Path) -> bool) -> Option<MagnitudeInstall> {
-    if managed.is_some() {
-        return managed;
+/// The refusal for a machine that has the Magnitude desktop app.
+fn ensure_no_desktop(l: &Layout) -> Result<()> {
+    if l.desktop_present() {
+        bail!("the Magnitude desktop app is installed and already provides the magnitude command; this app does not install a second copy");
     }
-    let exe = if windows { "magnitude.exe" } else { "magnitude" };
-    let mut cands: Vec<PathBuf> = Vec::new();
-    cands.extend(on_path);
-    if let Some(h) = home {
-        cands.push(h.join(".magnitude").join("bin").join(exe));
+    Ok(())
+}
+
+/// The version `current` names; None when it is missing or unusable.
+fn read_current(l: &Layout) -> Option<String> {
+    let current = l.cli_root.join("current");
+    let v = if l.windows {
+        std::fs::read_to_string(&current).ok()?.trim().to_string()
+    } else {
+        std::fs::read_link(&current).ok()?.to_str()?.to_string()
+    };
+    safe_component(&v).then_some(v)
+}
+
+#[cfg(unix)]
+fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(not(unix))]
+fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "symbolic links are not used on this system"))
+}
+
+/// Point `link` at `target`, replacing what is there in one step: a new link
+/// beside it is renamed over it.
+fn replace_symlink(target: &Path, link: &Path) -> Result<()> {
+    let name = link.file_name().and_then(|n| n.to_str()).context("link path has no file name")?;
+    let tmp = link.with_file_name(format!("{name}.new-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    symlink(target, &tmp).with_context(|| format!("create {}", tmp.display()))?;
+    std::fs::rename(&tmp, link).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::Error::new(e).context(format!("replace {}", link.display()))
+    })
+}
+
+/// Make `current` name `version`: a text file on Windows, a link elsewhere.
+fn write_current(l: &Layout, version: &str) -> Result<()> {
+    let current = l.cli_root.join("current");
+    if !l.windows {
+        return replace_symlink(Path::new(version), &current);
     }
-    if windows {
-        if let Some(l) = local_app_data {
-            cands.push(l.join("Programs").join("Magnitude CLI").join(exe));
+    let tmp = l.cli_root.join(format!(".current-{}", random_id()));
+    std::fs::write(&tmp, format!("{version}\n"))?;
+    std::fs::rename(&tmp, &current).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::Error::new(e).context("update the current version")
+    })
+}
+
+/// Delete a file that may be a running program: Windows refuses that, but
+/// allows renaming it out of the way first.
+fn delete_or_retire(p: &Path) -> Result<()> {
+    if std::fs::remove_file(p).is_ok() {
+        return Ok(());
+    }
+    let retired = p.with_file_name(format!("magnitude-retired-{}.exe", random_id()));
+    std::fs::rename(p, &retired).with_context(|| format!("remove {}; stop Magnitude first", p.display()))?;
+    let _ = std::fs::remove_file(&retired);
+    Ok(())
+}
+
+/// Put the launcher at `dst` the way Magnitude's installer does: leave an
+/// identical one alone, otherwise copy it in beside the old one, move the old
+/// one out of the way (a running program cannot be deleted, but can be
+/// renamed) and rename the new one into place.
+fn install_launcher(src: &Path, dst: &Path) -> Result<()> {
+    let dir = dst.parent().context("launcher path has no folder")?;
+    std::fs::create_dir_all(dir)?;
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.ends_with(".exe") && (n.starts_with("magnitude-incoming-") || n.starts_with("magnitude-retired-")) {
+            let _ = std::fs::remove_file(e.path());
         }
     }
-    cands.into_iter().find(|p| exists(p)).map(|bin| MagnitudeInstall { version: None, bin, managed: false })
+    if dst.is_file() && sha256_file(dst).ok() == Some(sha256_file(src)?) {
+        return Ok(());
+    }
+    let incoming = dir.join(format!("magnitude-incoming-{}.exe", random_id()));
+    std::fs::copy(src, &incoming).with_context(|| format!("copy the launcher to {}", incoming.display()))?;
+    let mut retired = None;
+    if dst.exists() {
+        let r = dir.join(format!("magnitude-retired-{}.exe", random_id()));
+        if let Err(e) = std::fs::rename(dst, &r) {
+            let _ = std::fs::remove_file(&incoming);
+            return Err(anyhow::Error::new(e).context(format!("replace {}; stop Magnitude first", dst.display())));
+        }
+        retired = Some(r);
+    }
+    if let Err(e) = std::fs::rename(&incoming, dst) {
+        if let Some(r) = &retired {
+            let _ = std::fs::rename(r, dst);
+        }
+        let _ = std::fs::remove_file(&incoming);
+        return Err(anyhow::Error::new(e).context(format!("install {}", dst.display())));
+    }
+    if let Some(r) = retired {
+        let _ = std::fs::remove_file(r);
+    }
+    Ok(())
+}
+
+/// Make the command point at the version in `version_dir`.
+fn install_command(l: &Layout, version_dir: &Path) -> Result<()> {
+    if l.windows {
+        return install_launcher(&version_dir.join("magnitude-launcher.exe"), &l.command);
+    }
+    std::fs::create_dir_all(l.command.parent().context("command path has no folder")?)?;
+    replace_symlink(Path::new("../cli/current/magnitude"), &l.command)
+}
+
+/// The files of a CLI-only package: (required, optional). Nothing else may be in it.
+fn payload_files(windows: bool) -> (&'static [&'static str], &'static [&'static str]) {
+    if windows {
+        (&["magnitude.exe", "magnitude-service.exe", "desktop-host.node", "magnitude-launcher.exe", "update-configuration.json", "update-trust.json"], &["LICENSE"])
+    } else {
+        (&["magnitude", "magnitude-service", "desktop-host.node", "update-configuration.json", "update-trust.json"], &["magnitude-command", "LICENSE"])
+    }
+}
+
+/// Check an unpacked package holds exactly the files Magnitude's layout
+/// expects, all of them regular files at the top level.
+fn validate_payload(dir: &Path, windows: bool) -> Result<()> {
+    let (required, optional) = payload_files(windows);
+    let mut seen: Vec<String> = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        // symlink_metadata: a link must not pass as a regular file.
+        if !std::fs::symlink_metadata(e.path())?.file_type().is_file() {
+            bail!("the package has {name}, which is not a regular file");
+        }
+        if !required.contains(&name.as_str()) && !optional.contains(&name.as_str()) {
+            bail!("the package has an unexpected file: {name}");
+        }
+        seen.push(name);
+    }
+    let missing: Vec<&str> = required.iter().copied().filter(|r| !seen.iter().any(|n| n == r)).collect();
+    if !missing.is_empty() {
+        bail!("the package is missing {}", missing.join(", "));
+    }
+    Ok(())
+}
+
+/// Files Magnitude signs on Windows.
+const SIGNED_FILES: [&str; 4] = ["magnitude.exe", "magnitude-service.exe", "desktop-host.node", "magnitude-launcher.exe"];
+/// The publisher name that must appear in the signer's certificate subject.
+const PUBLISHER: &str = "Magnitude AI Inc.";
+
+/// Prints `<file name>|<status>|<signer subject>` per file. The folder and the
+/// names arrive through the environment, so no path is built into the script.
+const SIGNATURE_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+foreach ($n in $env:OPENMODEL_SIGN_FILES.Split('|')) {
+  $s = Get-AuthenticodeSignature -LiteralPath ([System.IO.Path]::Combine($env:OPENMODEL_SIGN_DIR, $n))
+  $c = ''
+  if ($s.SignerCertificate) { $c = $s.SignerCertificate.Subject }
+  '{0}|{1}|{2}' -f $n, $s.Status, $c
+}
+"#;
+
+/// Judge the output of [`SIGNATURE_SCRIPT`]: every file in `files` needs a line
+/// with status `Valid` and a signer subject that names [`PUBLISHER`]. Missing or
+/// unreadable lines fail.
+fn check_signatures(out: &str, files: &[&str]) -> Result<()> {
+    for f in files {
+        let line = out.lines().find_map(|l| {
+            let mut p = l.trim().splitn(3, '|');
+            (p.next()? == *f).then(|| (p.next().unwrap_or("").trim(), p.next().unwrap_or("").trim()))
+        });
+        let Some((status, subject)) = line else { bail!("no signature result for {f}") };
+        if status != "Valid" {
+            bail!("{f} is not validly signed (status: {})", status.chars().take(40).collect::<String>());
+        }
+        if !subject.contains(PUBLISHER) {
+            bail!("{f} is not signed by {PUBLISHER} (signer: {})", subject.chars().take(120).collect::<String>());
+        }
+    }
+    Ok(())
+}
+
+/// Run PowerShell's `Get-AuthenticodeSignature` over `names` in `dir`. Fails
+/// when PowerShell does not run or exits with an error.
+fn signature_report(dir: &Path, names: &[&str]) -> Result<String> {
+    let mut c = std::process::Command::new("powershell");
+    c.args(["-NoProfile", "-NonInteractive", "-Command", SIGNATURE_SCRIPT]).env("OPENMODEL_SIGN_DIR", dir).env("OPENMODEL_SIGN_FILES", names.join("|")).stdin(std::process::Stdio::null());
+    // A PowerShell 7 parent leaves a module path Windows PowerShell 5.1 cannot load its modules from.
+    c.env_remove("PSModulePath");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = c.output().context("run PowerShell to check the signatures")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("the signature check did not run: {}", err.lines().find(|l| !l.trim().is_empty()).unwrap_or("PowerShell failed").trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Windows: the four signed files in `dir` carry a valid signature from Magnitude.
+fn verify_signatures(dir: &Path) -> Result<()> {
+    check_signatures(&signature_report(dir, &SIGNED_FILES)?, &SIGNED_FILES)
+}
+
+/// Keep the executable bits and drop anything else special from unpacked files.
+#[cfg(unix)]
+fn fix_modes(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let mut mode = std::fs::metadata(e.path())?.permissions().mode() & 0o777;
+        if matches!(e.file_name().to_str(), Some("magnitude" | "magnitude-service" | "magnitude-command")) {
+            mode |= 0o755;
+        }
+        std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn fix_modes(_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Delete everything in the CLI folder except `current` and the versions in `keep`; best effort.
+fn prune(cli_root: &Path, keep: &[&str]) {
+    for e in std::fs::read_dir(cli_root).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name == "current" || keep.contains(&name.as_str()) {
+            continue;
+        }
+        // DirEntry::file_type does not follow links, so a link is removed as a file.
+        let _ = if e.file_type().is_ok_and(|t| t.is_dir()) { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) };
+    }
+}
+
+/// Folders of the previous design under `<engines>/magnitude` (a folder per
+/// version with a `magnitude.json`, or an unfinished unpack); best effort.
+fn remove_old_style(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let old = p.join("magnitude.json").is_file() || p.extension().is_some_and(|x| x == "incoming");
+        if p.is_dir() && old {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
+/// The Magnitude CLI this app can use: the command in the official location
+/// for this platform, else `on_path` (a `magnitude` found on PATH). Nothing is run.
+fn pick_installed(l: Option<&Layout>, on_path: Option<PathBuf>) -> Option<MagnitudeInstall> {
+    if let Some(l) = l.filter(|l| l.command.is_file()) {
+        return Some(MagnitudeInstall { version: read_current(l), bin: l.command.clone(), managed: l.managed() });
+    }
+    on_path.map(|bin| MagnitudeInstall { version: None, bin, managed: false })
 }
 
 /// The Magnitude CLI this app can use, if any (see [`pick_installed`] for the order).
 pub fn installed(s: &Settings) -> Option<MagnitudeInstall> {
-    let managed = managed_install(s);
-    if managed.is_some() {
-        return managed;
-    }
-    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    pick_installed(None, which::which("magnitude").ok(), home_dir().as_deref(), local.as_deref(), cfg!(windows), &|p| p.is_file())
+    pick_installed(Layout::from_env(s).as_ref(), which::which("magnitude").ok())
 }
 
-/// Delete this app's own copy. Copies Magnitude or the user installed elsewhere are left alone.
-pub fn remove(s: &Settings) -> Result<()> {
-    let r = root(s);
-    if r.exists() {
-        std::fs::remove_dir_all(&r).with_context(|| format!("remove {}; stop Magnitude first", r.display()))?;
+/// Undo this app's install: Magnitude's `cli` folder and its command. Only
+/// when this app made the install (the marker); everything else in
+/// `.magnitude` (models, settings, logs) stays. With the desktop app present
+/// the command is its own, so only the marker goes.
+fn remove_at(l: &Layout) -> Result<()> {
+    if !l.marker.is_file() {
+        return Ok(());
     }
-    Ok(())
+    if !l.desktop_present() {
+        if l.cli_root.exists() {
+            std::fs::remove_dir_all(&l.cli_root).with_context(|| format!("remove {}; stop Magnitude first", l.cli_root.display()))?;
+        }
+        // symlink_metadata: the Unix command is a link that now points nowhere.
+        if std::fs::symlink_metadata(&l.command).is_ok() {
+            if l.windows {
+                delete_or_retire(&l.command)?;
+            } else {
+                std::fs::remove_file(&l.command).with_context(|| format!("remove {}", l.command.display()))?;
+            }
+        }
+        if l.windows {
+            // Only succeeds when the folder is empty.
+            let _ = l.command.parent().map(std::fs::remove_dir);
+        }
+    }
+    if let Some(dir) = l.marker.parent() {
+        remove_old_style(dir);
+    }
+    std::fs::remove_file(&l.marker).with_context(|| format!("remove {}", l.marker.display()))
+}
+
+/// Remove what this app installed (see [`remove_at`]). Copies Magnitude or the user installed are left alone.
+pub fn remove(s: &Settings) -> Result<()> {
+    match Layout::from_env(s) {
+        Some(l) => remove_at(&l),
+        None => Ok(()),
+    }
 }
 
 fn sha256_file(p: &Path) -> Result<String> {
@@ -263,22 +568,9 @@ fn verify_file(p: &Path, a: &Artifact) -> Result<()> {
     Ok(())
 }
 
-/// Depth left after following `target` from `depth` folders below the
-/// extraction root; None when it climbs out of the root or is absolute.
-fn lexical_depth(mut depth: usize, target: &Path) -> Option<usize> {
-    for c in target.components() {
-        match c {
-            Component::Normal(_) => depth += 1,
-            Component::CurDir => {}
-            Component::ParentDir => depth = depth.checked_sub(1)?,
-            Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    Some(depth)
-}
-
 /// Refuse a .tar.gz that tries to leave the extraction folder: entry paths
-/// that are absolute or contain `..`, links pointing outside, and device nodes.
+/// that are absolute or contain `..`, any kind of link, and device nodes. The
+/// package is flat files, so a link has no business in it.
 fn check_tar_gz(archive: &Path) -> Result<()> {
     let f = std::fs::File::open(archive).with_context(|| format!("open {}", archive.display()))?;
     let mut t = tar::Archive::new(flate2::read::GzDecoder::new(f));
@@ -289,16 +581,8 @@ fn check_tar_gz(archive: &Path) -> Result<()> {
             bail!("unsafe path in archive: {}", path.display());
         }
         use tar::EntryType as T;
-        let kind = e.header().entry_type();
-        match kind {
-            T::Symlink | T::Link => {
-                let target = e.link_name()?.map(|l| l.into_owned()).unwrap_or_default();
-                // A symlink is resolved from its own folder, a hard link from the root.
-                let base = if kind == T::Symlink { path.components().filter(|c| matches!(c, Component::Normal(_))).count().saturating_sub(1) } else { 0 };
-                if lexical_depth(base, &target).is_none() {
-                    bail!("link in archive points outside it: {} -> {}", path.display(), target.display());
-                }
-            }
+        match e.header().entry_type() {
+            T::Symlink | T::Link => bail!("link in archive: {}", path.display()),
             T::Char | T::Block | T::Fifo => bail!("special file in archive: {}", path.display()),
             _ => {}
         }
@@ -313,11 +597,56 @@ fn unpack(archive: &Path, dest: &Path) -> Result<()> {
     extract_archive(archive, dest)
 }
 
+/// Install a downloaded package into Magnitude's CLI-only layout, the way its
+/// own install script does: unpack to a staging folder, check the files (and
+/// `verify`, the signature check) there, move it to `<cli>/<version>`, make
+/// `current` name it, install the command, drop older versions except the
+/// previous one, and record the marker. PATH and shell files are never touched.
+fn place(l: &Layout, archive: &Path, version: &str, verify: &dyn Fn(&Path) -> Result<()>) -> Result<MagnitudeInstall> {
+    ensure_no_desktop(l)?;
+    if !safe_component(version) || version == "current" {
+        bail!("not a usable version: {version}");
+    }
+    std::fs::create_dir_all(&l.cli_root)?;
+    let staging = l.cli_root.join(format!(".staging-{version}"));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+    let checked = unpack(archive, &staging).and_then(|_| validate_payload(&staging, l.windows)).and_then(|_| verify(&staging)).and_then(|_| fix_modes(&staging));
+    if let Err(e) = checked {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+
+    // What `current` names now is the version to keep as a fallback.
+    let previous = read_current(l);
+    let dir = l.cli_root.join(version);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).context("this version is in use; stop Magnitude first")?;
+    }
+    std::fs::rename(&staging, &dir)?;
+    write_current(l, version)?;
+    install_command(l, &dir)?;
+
+    let mut keep = vec![version];
+    keep.extend(previous.as_deref());
+    prune(&l.cli_root, &keep);
+    if let Some(m) = l.marker.parent() {
+        std::fs::create_dir_all(m)?;
+        remove_old_style(m);
+    }
+    std::fs::write(&l.marker, serde_json::to_vec_pretty(&serde_json::json!({ "version": version }))?)?;
+    Ok(MagnitudeInstall { version: Some(version.to_string()), bin: l.command.clone(), managed: l.managed() })
+}
+
 /// Download the newest CLI package, check its size and SHA-256 against the
-/// release file, unpack it under `<engines>/magnitude/<version>/` and drop
-/// older copies this app installed. The checksum comes from the same release
-/// as the archive (see the module notes).
+/// release file and install it into Magnitude's own `.magnitude/cli` layout
+/// (see [`place`]). The checksum comes from the same release as the archive
+/// (see the module notes). On Windows the signatures of the signed files are
+/// checked as well, which does bind the files to their publisher.
 pub async fn install(s: &Settings, cancel: &CancellationToken, job_id: &str, progress: &ProgressFn) -> Result<MagnitudeInstall> {
+    let layout = Layout::from_env(s).context("cannot find your home folder")?;
+    ensure_no_desktop(&layout)?;
     let http = crate::http_client();
     let (art, url) = find_latest(&http, s).await?;
 
@@ -332,49 +661,16 @@ pub async fn install(s: &Settings, cancel: &CancellationToken, job_id: &str, pro
         return Err(crate::download::Cancelled.into());
     }
 
-    let base = root(s);
-    let dir = base.join(&art.version);
-    let incoming = base.join(format!("{}.incoming", art.version));
-    let bin_in = {
-        let (dl, incoming) = (dl.clone(), incoming.clone());
-        tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-            if incoming.exists() {
-                std::fs::remove_dir_all(&incoming)?;
-            }
-            let r = unpack(&dl, &incoming).and_then(|_| find_binary(&incoming, "magnitude").with_context(|| format!("the archive has no {}", exe_name("magnitude"))));
-            if r.is_err() {
-                let _ = std::fs::remove_dir_all(&incoming);
-            }
-            r
+    let r = {
+        let (dl, version) = (dl.clone(), art.version.clone());
+        tokio::task::spawn_blocking(move || {
+            let signed = |dir: &Path| if layout.windows { verify_signatures(dir) } else { Ok(()) };
+            place(&layout, &dl, &version, &signed)
         })
-        .await??
+        .await?
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin_in, std::fs::Permissions::from_mode(0o755))?;
-    }
-    let _ = bin_in;
-
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).context("an older copy of this version is in use; stop Magnitude first")?;
-    }
-    std::fs::rename(&incoming, &dir)?;
-    let bin = find_binary(&dir, "magnitude").context("the executable vanished after unpacking")?;
-    let i = MagnitudeInstall { version: Some(art.version.clone()), bin, managed: true };
-    std::fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(&i)?)?;
     let _ = std::fs::remove_file(&dl);
-
-    // Older copies of ours (and leftovers of an interrupted unpack); best effort,
-    // since one may still be running.
-    for e in std::fs::read_dir(&base).into_iter().flatten().flatten() {
-        let p = e.path();
-        let stale = p.join(MANIFEST).is_file() || p.extension().is_some_and(|x| x == "incoming");
-        if p != dir && p.is_dir() && stale {
-            let _ = std::fs::remove_dir_all(&p);
-        }
-    }
-    Ok(i)
+    r
 }
 
 /// `http://127.0.0.1:10100`
@@ -533,40 +829,406 @@ mod tests {
         }
     }
 
-    fn found(managed: bool, path: bool) -> (Option<MagnitudeInstall>, Option<PathBuf>) {
-        (managed.then(|| MagnitudeInstall { version: Some("0.3.19".into()), bin: "/app/magnitude".into(), managed: true }), path.then(|| PathBuf::from("/usr/bin/magnitude")))
+    fn layout(d: &Path, windows: bool) -> Layout {
+        Layout::new(&d.join("home"), Some(&d.join("local")), &d.join("engines").join("magnitude"), windows).unwrap()
+    }
+
+    /// Write `name` under `dir` with `body`, making folders as needed.
+    fn put(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+        p
     }
 
     #[test]
-    fn candidate_order() {
-        let home = Path::new("/home/u");
-        let lad = Path::new("C:/Users/u/AppData/Local");
-        let all = |_: &Path| true;
-        let none = |_: &Path| false;
-        // The app's own copy beats everything.
-        let (m, p) = found(true, true);
-        let i = pick_installed(m, p, Some(home), Some(lad), false, &all).unwrap();
-        assert!(i.managed && i.version.as_deref() == Some("0.3.19"));
-        // Then PATH; version is not known and the copy is not ours.
-        let (m, p) = found(false, true);
-        let i = pick_installed(m, p, Some(home), Some(lad), false, &all).unwrap();
-        assert_eq!((i.bin, i.managed, i.version), (PathBuf::from("/usr/bin/magnitude"), false, None));
-        // Then the home folder.
-        let i = pick_installed(None, None, Some(home), Some(lad), false, &all).unwrap();
-        assert_eq!(i.bin, home.join(".magnitude").join("bin").join("magnitude"));
-        // Windows: .exe, and the per-user program folder after home.
-        let only_lad = |p: &Path| p.starts_with(lad);
-        let i = pick_installed(None, None, Some(home), Some(lad), true, &only_lad).unwrap();
-        assert_eq!(i.bin, lad.join("Programs").join("Magnitude CLI").join("magnitude.exe"));
-        let i = pick_installed(None, None, Some(home), Some(lad), true, &all).unwrap();
-        assert_eq!(i.bin, home.join(".magnitude").join("bin").join("magnitude.exe"));
-        // LOCALAPPDATA means nothing off Windows; missing files and missing env give None.
-        assert!(pick_installed(None, None, None, Some(lad), false, &all).is_none());
-        assert!(pick_installed(None, None, Some(home), Some(lad), true, &none).is_none());
-        // A PATH hit that is not there is skipped in favour of the next place.
-        let only_home = |p: &Path| p.starts_with(home);
-        let (m, p) = found(false, true);
-        assert!(pick_installed(m, p, Some(home), None, false, &only_home).unwrap().bin.starts_with(home));
+    fn layout_paths() {
+        let l = Layout::new(Path::new("/h"), Some(Path::new("/l")), Path::new("/e/magnitude"), true).unwrap();
+        assert_eq!(l.cli_root, Path::new("/h").join(".magnitude").join("cli"));
+        assert_eq!(l.command, Path::new("/l").join("Programs").join("Magnitude CLI").join("magnitude.exe"));
+        assert_eq!(l.desktop_app, Some(Path::new("/l").join("Programs").join("Magnitude").join("Magnitude.exe")));
+        assert_eq!(l.marker, Path::new("/e/magnitude").join("managed.json"));
+        let l = Layout::new(Path::new("/h"), None, Path::new("/e/magnitude"), false).unwrap();
+        assert_eq!(l.command, Path::new("/h").join(".magnitude").join("bin").join("magnitude"));
+        assert!(l.desktop_app.is_none() && !l.desktop_present());
+        // Windows needs LOCALAPPDATA.
+        assert!(Layout::new(Path::new("/h"), None, Path::new("/e/magnitude"), true).is_none());
+    }
+
+    #[test]
+    fn payload_validation() {
+        for windows in [true, false] {
+            let (required, optional) = payload_files(windows);
+            let d = tempfile::tempdir().unwrap();
+            for n in required {
+                put(d.path(), n, "x");
+            }
+            validate_payload(d.path(), windows).unwrap();
+            for n in optional {
+                put(d.path(), n, "x");
+            }
+            validate_payload(d.path(), windows).unwrap();
+            // A required file missing: every missing name is listed.
+            std::fs::remove_file(d.path().join(required[0])).unwrap();
+            std::fs::remove_file(d.path().join(required[1])).unwrap();
+            let e = validate_payload(d.path(), windows).unwrap_err().to_string();
+            assert!(e.contains("missing") && e.contains(required[0]) && e.contains(required[1]), "{e}");
+            put(d.path(), required[0], "x");
+            put(d.path(), required[1], "x");
+            // Something unexpected: a stray file, then a folder.
+            put(d.path(), "extra.txt", "x");
+            assert!(validate_payload(d.path(), windows).unwrap_err().to_string().contains("unexpected file: extra.txt"));
+            std::fs::remove_file(d.path().join("extra.txt")).unwrap();
+            std::fs::create_dir(d.path().join("sub")).unwrap();
+            assert!(validate_payload(d.path(), windows).unwrap_err().to_string().contains("not a regular file"));
+        }
+        // The other platform's set does not pass: names differ (and `magnitude-launcher.exe` is only expected on Windows).
+        let d = tempfile::tempdir().unwrap();
+        for n in payload_files(false).0 {
+            put(d.path(), n, "x");
+        }
+        assert!(validate_payload(d.path(), true).is_err());
+        put(d.path(), "magnitude-launcher.exe", "x");
+        assert!(validate_payload(d.path(), false).is_err());
+        assert!(validate_payload(&d.path().join("nope"), false).is_err());
+    }
+
+    #[test]
+    fn current_is_written_replaced_and_read_back() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(d.path(), true);
+        std::fs::create_dir_all(&l.cli_root).unwrap();
+        assert_eq!(read_current(&l), None);
+        write_current(&l, "0.3.19").unwrap();
+        assert_eq!(std::fs::read_to_string(l.cli_root.join("current")).unwrap(), "0.3.19\n");
+        assert_eq!(read_current(&l).as_deref(), Some("0.3.19"));
+        write_current(&l, "0.4.0-alpha.1").unwrap();
+        assert_eq!(read_current(&l).as_deref(), Some("0.4.0-alpha.1"));
+        // Only `current` is left: the temporary file was renamed over it.
+        assert_eq!(std::fs::read_dir(&l.cli_root).unwrap().count(), 1);
+        // Content that is not a version is not trusted.
+        std::fs::write(l.cli_root.join("current"), "..\\evil\n").unwrap();
+        assert_eq!(read_current(&l), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_link_is_written_replaced_and_read_back() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(d.path(), false);
+        std::fs::create_dir_all(&l.cli_root).unwrap();
+        assert_eq!(read_current(&l), None);
+        write_current(&l, "0.3.19").unwrap();
+        assert_eq!(std::fs::read_link(l.cli_root.join("current")).unwrap(), Path::new("0.3.19"));
+        write_current(&l, "0.4.0").unwrap();
+        assert_eq!(read_current(&l).as_deref(), Some("0.4.0"));
+        assert_eq!(std::fs::read_dir(&l.cli_root).unwrap().count(), 1);
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn launcher_fresh_identical_and_replaced() {
+        let d = tempfile::tempdir().unwrap();
+        let src = put(d.path(), "src/magnitude-launcher.exe", "v1");
+        let dst = d.path().join("Programs").join("Magnitude CLI").join("magnitude.exe");
+        let dir = dst.parent().unwrap().to_path_buf();
+        // Fresh: the folder is made, and stale leftovers of earlier runs go.
+        put(&dir, "magnitude-incoming-aaa.exe", "old");
+        put(&dir, "magnitude-retired-bbb.exe", "old");
+        put(&dir, "notes.txt", "mine");
+        install_launcher(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "v1");
+        assert_eq!(names(&dir), ["magnitude.exe", "notes.txt"]);
+        // Identical: the file is not touched.
+        let before = std::fs::metadata(&dst).unwrap().modified().unwrap();
+        install_launcher(&src, &dst).unwrap();
+        assert_eq!(std::fs::metadata(&dst).unwrap().modified().unwrap(), before);
+        assert_eq!(names(&dir), ["magnitude.exe", "notes.txt"]);
+        // Different: replaced, with nothing left over.
+        let src2 = put(d.path(), "src2/magnitude-launcher.exe", "v2");
+        install_launcher(&src2, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "v2");
+        assert_eq!(names(&dir), ["magnitude.exe", "notes.txt"]);
+    }
+
+    /// A package for `windows` whose file bodies carry `tag`.
+    fn make_archive(d: &Path, windows: bool, tag: &str, extra: &[(&str, &str)]) -> PathBuf {
+        let (required, optional) = payload_files(windows);
+        let mut files: Vec<(String, String)> = required.iter().chain(optional.iter().take(1)).map(|n| (n.to_string(), format!("{n}:{tag}"))).collect();
+        files.extend(extra.iter().map(|(n, b)| (n.to_string(), b.to_string())));
+        let entries: Vec<(&str, u8, &str)> = files.iter().map(|(n, b)| (n.as_str(), b'0', b.as_str())).collect();
+        let p = d.join(format!("{tag}.tar.gz"));
+        std::fs::write(&p, raw_tar_gz(&entries)).unwrap();
+        p
+    }
+
+    fn accept(_: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    #[test]
+    fn place_installs_updates_and_prunes() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(d.path(), true);
+        let a1 = make_archive(d.path(), true, "1.0.0", &[]);
+        let r = place(&l, &a1, "1.0.0", &accept).unwrap();
+        assert_eq!((r.version.as_deref(), r.bin.as_path(), r.managed), (Some("1.0.0"), l.command.as_path(), true));
+        assert_eq!(names(&l.cli_root), ["1.0.0", "current"]);
+        assert_eq!(std::fs::read_to_string(l.cli_root.join("1.0.0").join("magnitude.exe")).unwrap(), "magnitude.exe:1.0.0");
+        assert_eq!(read_current(&l).as_deref(), Some("1.0.0"));
+        assert_eq!(std::fs::read_to_string(&l.command).unwrap(), "magnitude-launcher.exe:1.0.0");
+        let marker: serde_json::Value = serde_json::from_slice(&std::fs::read(&l.marker).unwrap()).unwrap();
+        assert_eq!(marker, serde_json::json!({ "version": "1.0.0" }));
+        assert_eq!(pick_installed(Some(&l), None), Some(r));
+
+        // Two more versions: the previous one stays, the one before it goes, and
+        // other things in the folder (leftover staging) go with it.
+        std::fs::create_dir_all(l.cli_root.join(".staging-junk")).unwrap();
+        put(&l.cli_root, ".current-leftover", "x");
+        place(&l, &make_archive(d.path(), true, "1.1.0", &[]), "1.1.0", &accept).unwrap();
+        assert_eq!(names(&l.cli_root), ["1.0.0", "1.1.0", "current"]);
+        place(&l, &make_archive(d.path(), true, "1.2.0", &[]), "1.2.0", &accept).unwrap();
+        assert_eq!(names(&l.cli_root), ["1.1.0", "1.2.0", "current"]);
+        assert_eq!(read_current(&l).as_deref(), Some("1.2.0"));
+        assert_eq!(std::fs::read_to_string(&l.command).unwrap(), "magnitude-launcher.exe:1.2.0");
+
+        // The same version again replaces its folder; the previous version is then
+        // the one `current` already named, so the older fallback goes.
+        place(&l, &make_archive(d.path(), true, "1.2.0", &[("LICENSE", "changed")]), "1.2.0", &accept).unwrap();
+        assert_eq!(names(&l.cli_root), ["1.2.0", "current"]);
+        assert_eq!(std::fs::read_to_string(l.cli_root.join("1.2.0").join("LICENSE")).unwrap(), "changed");
+    }
+
+    #[test]
+    fn place_cleans_stale_staging_and_old_style_copies() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(d.path(), true);
+        put(&l.cli_root, ".staging-1.0.0/junk.txt", "x");
+        let old = l.marker.parent().unwrap().to_path_buf();
+        put(&old, "0.3.0/magnitude.json", "{}");
+        put(&old, "0.3.1.incoming/x", "x");
+        put(&old, "keepme/readme.txt", "x");
+        place(&l, &make_archive(d.path(), true, "1.0.0", &[]), "1.0.0", &accept).unwrap();
+        assert_eq!(names(&l.cli_root), ["1.0.0", "current"]);
+        assert_eq!(names(&old), ["keepme", "managed.json"]);
+    }
+
+    #[test]
+    fn place_changes_nothing_when_the_package_or_signature_is_bad() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(d.path(), true);
+        place(&l, &make_archive(d.path(), true, "1.0.0", &[]), "1.0.0", &accept).unwrap();
+        let state = |l: &Layout| (names(&l.cli_root), std::fs::read_to_string(&l.command).unwrap(), read_current(l));
+        let before = state(&l);
+
+        // Failing signature check: it saw the unpacked files, and nothing stays behind.
+        let saw = std::cell::Cell::new(false);
+        let deny = |dir: &Path| -> Result<()> {
+            saw.set(dir.join("magnitude-launcher.exe").is_file());
+            bail!("bad signature")
+        };
+        let e = place(&l, &make_archive(d.path(), true, "2.0.0", &[]), "2.0.0", &deny).unwrap_err().to_string();
+        assert_eq!(e, "bad signature");
+        assert!(saw.get());
+        assert_eq!(state(&l), before);
+
+        // An extra file, a missing file, a folder entry and a link entry.
+        let extra = make_archive(d.path(), true, "3.0.0", &[("surprise.dll", "x")]);
+        assert!(place(&l, &extra, "3.0.0", &accept).unwrap_err().to_string().contains("unexpected"));
+        let (required, _) = payload_files(true);
+        let entries: Vec<(&str, u8, &str)> = required.iter().skip(1).map(|n| (*n, b'0', "x")).collect();
+        let missing = d.path().join("missing.tar.gz");
+        std::fs::write(&missing, raw_tar_gz(&entries)).unwrap();
+        assert!(place(&l, &missing, "4.0.0", &accept).unwrap_err().to_string().contains("missing"));
+        let nested = d.path().join("nested.tar.gz");
+        std::fs::write(&nested, raw_tar_gz(&[("pkg/", b'5', ""), ("pkg/magnitude.exe", b'0', "x")])).unwrap();
+        assert!(place(&l, &nested, "5.0.0", &accept).is_err());
+        let linked = d.path().join("linked.tar.gz");
+        std::fs::write(&linked, raw_tar_gz(&[("magnitude.exe", b'2', "magnitude-service.exe")])).unwrap();
+        assert!(place(&l, &linked, "6.0.0", &accept).unwrap_err().to_string().contains("link"));
+        // A version that is not a plain name.
+        assert!(place(&l, &extra, "../x", &accept).is_err());
+        assert!(place(&l, &extra, "current", &accept).is_err());
+        assert_eq!(state(&l), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn place_installs_with_links_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(d.path(), false);
+        place(&l, &make_archive(d.path(), false, "1.0.0", &[]), "1.0.0", &accept).unwrap();
+        assert_eq!(std::fs::read_link(l.cli_root.join("current")).unwrap(), Path::new("1.0.0"));
+        assert_eq!(std::fs::read_link(&l.command).unwrap(), Path::new("../cli/current/magnitude"));
+        // The relative link resolves through `current` to the file in the version folder.
+        assert_eq!(std::fs::read_to_string(&l.command).unwrap(), "magnitude:1.0.0");
+        assert!(std::fs::metadata(l.cli_root.join("1.0.0").join("magnitude")).unwrap().permissions().mode() & 0o111 != 0);
+        place(&l, &make_archive(d.path(), false, "1.1.0", &[]), "1.1.0", &accept).unwrap();
+        assert_eq!(std::fs::read_to_string(&l.command).unwrap(), "magnitude:1.1.0");
+        assert_eq!(read_current(&l).as_deref(), Some("1.1.0"));
+        assert_eq!(names(&l.cli_root), ["1.0.0", "1.1.0", "current"]);
+        assert!(l.managed());
+        // Removing drops the link even though it dangles once `cli` is gone.
+        put(&d.path().join("home"), ".magnitude/models/m.gguf", "m");
+        remove_at(&l).unwrap();
+        assert!(!l.cli_root.exists() && std::fs::symlink_metadata(&l.command).is_err() && !l.marker.exists());
+        assert!(d.path().join("home/.magnitude/models/m.gguf").is_file());
+    }
+
+    #[test]
+    fn desktop_app_blocks_install_and_remove_keeps_everything_but_the_marker() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(d.path(), true);
+        put(d.path(), "local/Programs/Magnitude/Magnitude.exe", "desktop");
+        // Install is refused before anything is created.
+        let a = make_archive(d.path(), true, "1.0.0", &[]);
+        let e = place(&l, &a, "1.0.0", &accept).unwrap_err().to_string();
+        assert!(e.contains("desktop app"), "{e}");
+        assert!(!l.cli_root.exists() && !l.command.exists() && !l.marker.exists());
+        // Something from an earlier install of ours: not managed now, and remove only drops the marker.
+        put(&l.cli_root, "0.9.0/magnitude.exe", "x");
+        put(&l.cli_root, "current", "0.9.0\n");
+        put(l.command.parent().unwrap(), "magnitude.exe", "launcher");
+        put(l.marker.parent().unwrap(), "managed.json", "{}");
+        assert!(!l.managed());
+        remove_at(&l).unwrap();
+        assert!(!l.marker.exists());
+        assert!(l.cli_root.join("0.9.0").join("magnitude.exe").is_file() && l.cli_root.join("current").is_file() && l.command.is_file());
+        assert!(d.path().join("local/Programs/Magnitude/Magnitude.exe").is_file());
+    }
+
+    #[test]
+    fn remove_deletes_ours_and_keeps_the_rest() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(d.path(), true);
+        place(&l, &make_archive(d.path(), true, "1.0.0", &[]), "1.0.0", &accept).unwrap();
+        let magnitude = d.path().join("home").join(".magnitude");
+        put(&magnitude, "models/m.gguf", "model");
+        put(&magnitude, "config.json", "{}");
+        put(&magnitude, "logs/a.log", "log");
+        put(l.marker.parent().unwrap(), "0.3.0/magnitude.json", "{}");
+        let other = put(d.path(), "local/Programs/Other/other.exe", "other");
+        assert!(l.managed());
+        remove_at(&l).unwrap();
+        assert!(!l.cli_root.exists() && !l.command.exists() && !l.marker.exists());
+        // The `Magnitude CLI` folder went because it was empty; the previous design's copy went too.
+        assert!(!l.command.parent().unwrap().exists());
+        assert!(!l.marker.parent().unwrap().join("0.3.0").exists());
+        assert_eq!(names(&magnitude), ["config.json", "logs", "models"]);
+        assert!(other.is_file() && magnitude.join("models").join("m.gguf").is_file());
+        // Nothing left to do the second time.
+        remove_at(&l).unwrap();
+    }
+
+    #[test]
+    fn remove_without_marker_does_nothing_and_keeps_a_non_empty_command_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(d.path(), true);
+        put(&l.cli_root, "1.0.0/magnitude.exe", "x");
+        put(l.command.parent().unwrap(), "magnitude.exe", "launcher");
+        // Not ours: untouched.
+        remove_at(&l).unwrap();
+        assert!(l.cli_root.join("1.0.0").is_dir() && l.command.is_file());
+        // Ours, with another file in the command's folder: the folder stays.
+        put(l.marker.parent().unwrap(), "managed.json", "{}");
+        put(l.command.parent().unwrap(), "notes.txt", "mine");
+        remove_at(&l).unwrap();
+        assert!(!l.command.exists() && l.command.parent().unwrap().join("notes.txt").is_file());
+    }
+
+    #[test]
+    fn managed_needs_marker_command_and_no_desktop_app() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(d.path(), true);
+        assert!(!l.managed());
+        put(l.marker.parent().unwrap(), "managed.json", "{}");
+        assert!(!l.managed(), "no command");
+        put(l.command.parent().unwrap(), "magnitude.exe", "x");
+        assert!(l.managed());
+        let desktop = put(d.path(), "local/Programs/Magnitude/Magnitude.exe", "x");
+        assert!(!l.managed(), "desktop app present");
+        std::fs::remove_file(desktop).unwrap();
+        std::fs::remove_file(&l.marker).unwrap();
+        assert!(!l.managed(), "no marker");
+    }
+
+    #[test]
+    fn installed_order() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(d.path(), true);
+        let on_path = PathBuf::from("/usr/bin/magnitude");
+        // Nothing anywhere.
+        assert_eq!(pick_installed(Some(&l), None), None);
+        assert_eq!(pick_installed(None, None), None);
+        // Only PATH: version unknown, not ours.
+        let i = pick_installed(Some(&l), Some(on_path.clone())).unwrap();
+        assert_eq!((i.bin.as_path(), i.managed, i.version.as_deref()), (on_path.as_path(), false, None));
+        assert_eq!(pick_installed(None, Some(on_path.clone())).unwrap().bin, on_path);
+        // The official location beats PATH; without the marker it is not ours, but the version is read.
+        put(l.command.parent().unwrap(), "magnitude.exe", "x");
+        put(&l.cli_root, "current", "0.3.19\n");
+        let i = pick_installed(Some(&l), Some(on_path.clone())).unwrap();
+        assert_eq!((i.bin.as_path(), i.managed, i.version.as_deref()), (l.command.as_path(), false, Some("0.3.19")));
+        // With the marker it is ours.
+        put(l.marker.parent().unwrap(), "managed.json", "{}");
+        assert!(pick_installed(Some(&l), Some(on_path.clone())).unwrap().managed);
+        // A command that is a folder, not a file, does not count.
+        let d2 = tempfile::tempdir().unwrap();
+        let l2 = layout(d2.path(), false);
+        std::fs::create_dir_all(&l2.command).unwrap();
+        assert_eq!(pick_installed(Some(&l2), None), None);
+    }
+
+    #[test]
+    fn signature_output_is_judged() {
+        let files = ["magnitude.exe", "desktop-host.node"];
+        let ok = "magnitude.exe|Valid|CN=Magnitude AI Inc., O=Magnitude AI Inc., L=SF, C=US\r\ndesktop-host.node|Valid|CN=\"Magnitude AI Inc.\", C=US\r\n";
+        check_signatures(ok, &files).unwrap();
+        // Only the listed files matter, and order does not.
+        check_signatures("x.dll|NotSigned|\ndesktop-host.node|Valid|CN=Magnitude AI Inc.\nmagnitude.exe|Valid|CN=Magnitude AI Inc.", &files).unwrap();
+        // Valid, but someone else's certificate.
+        let e = check_signatures("magnitude.exe|Valid|CN=Magnitude AI Inc.\ndesktop-host.node|Valid|CN=Somebody Else Ltd", &files).unwrap_err().to_string();
+        assert!(e.contains("desktop-host.node") && e.contains("not signed by"), "{e}");
+        // Not signed, altered, or not trusted.
+        for status in ["NotSigned", "HashMismatch", "UnknownError", "NotTrusted", "valid", ""] {
+            let out = format!("magnitude.exe|Valid|CN=Magnitude AI Inc.\ndesktop-host.node|{status}|CN=Magnitude AI Inc.");
+            let e = check_signatures(&out, &files).unwrap_err().to_string();
+            assert!(e.contains("not validly signed"), "{status}: {e}");
+        }
+        // A file without a line, a line without a subject, and plain garbage all fail.
+        assert!(check_signatures("magnitude.exe|Valid|CN=Magnitude AI Inc.", &files).unwrap_err().to_string().contains("no signature result"));
+        assert!(check_signatures("magnitude.exe|Valid\ndesktop-host.node|Valid|CN=Magnitude AI Inc.", &files).is_err());
+        for bad in ["", "garbage", "\n\n", "|||", "Valid|Magnitude AI Inc.", "magnitude.exe Valid CN=Magnitude AI Inc."] {
+            assert!(check_signatures(bad, &files).is_err(), "{bad:?}");
+        }
+        assert!(check_signatures("", &[]).is_ok());
+    }
+
+    /// Runs the real PowerShell script on files that are not signed (no download of Magnitude):
+    /// `cargo test -p openmodel-core magnitude::tests::live_signature_check -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_signature_check() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        for n in SIGNED_FILES {
+            std::fs::copy(&exe, d.path().join(n)).unwrap();
+        }
+        let out = signature_report(d.path(), &SIGNED_FILES).unwrap();
+        println!("{out}");
+        assert_eq!(out.lines().filter(|l| l.contains('|')).count(), 4);
+        let e = verify_signatures(d.path()).unwrap_err().to_string();
+        assert!(e.contains("not validly signed"), "{e}");
+        // A file that is not there makes the script fail instead of passing.
+        std::fs::remove_file(d.path().join("desktop-host.node")).unwrap();
+        assert!(signature_report(d.path(), &SIGNED_FILES).is_err());
     }
 
     fn artifact(file: &str, data: &[u8], size: u64) -> Artifact {
@@ -625,11 +1287,12 @@ mod tests {
     }
 
     #[test]
-    fn unpack_finds_the_executable_wherever_it_is() {
-        let (d, r) = try_unpack(&[("pkg/", b'5', ""), ("pkg/bin/", b'5', ""), (&format!("pkg/bin/{}", exe_name("magnitude")), b'0', "x"), ("pkg/readme.txt", b'0', "hi")]);
+    fn unpack_writes_flat_files() {
+        let (d, r) = try_unpack(&[("a.txt", b'0', "x"), ("./b.txt", b'0', "y")]);
         r.unwrap();
-        let bin = find_binary(&d.path().join("out").join("inner"), "magnitude").unwrap();
-        assert_eq!(std::fs::read_to_string(bin).unwrap(), "x");
+        let out = d.path().join("out").join("inner");
+        assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "x");
+        assert_eq!(std::fs::read_to_string(out.join("b.txt")).unwrap(), "y");
     }
 
     #[test]
@@ -642,8 +1305,8 @@ mod tests {
         assert!(!d.path().join("out").join("evil.txt").exists());
         let (_d, r) = try_unpack(&[("/tmp/evil.txt", b'0', "boom")]);
         assert!(r.is_err());
-        // Links may not point outside either (symlink from its own folder, hard link from the root).
-        assert!(try_unpack(&[("link", b'2', "../../etc/passwd")]).1.unwrap_err().to_string().contains("outside"));
+        // Links are refused, wherever they point.
+        assert!(try_unpack(&[("link", b'2', "../../etc/passwd")]).1.unwrap_err().to_string().contains("link"));
         assert!(try_unpack(&[("d/link", b'2', "../../x")]).1.is_err());
         assert!(try_unpack(&[("link", b'2', "/etc/passwd")]).1.is_err());
         assert!(try_unpack(&[("hard", b'1', "../x")]).1.is_err());
@@ -652,32 +1315,11 @@ mod tests {
     }
 
     #[test]
-    fn unpack_allows_links_that_stay_inside() {
-        // Creating links needs privileges on some systems, so only the safety scan is run.
-        let d = tempfile::tempdir().unwrap();
-        let a = d.path().join("a.tar.gz");
-        std::fs::write(&a, raw_tar_gz(&[("a/real.txt", b'0', "x"), ("b/link", b'2', "../a/real.txt"), ("hard", b'1', "a/real.txt")])).unwrap();
-        check_tar_gz(&a).unwrap();
-    }
-
-    #[test]
-    fn manifest_roundtrip_and_remove() {
-        let d = tempfile::tempdir().unwrap();
-        let s = Settings { engines_dir: d.path().join("engines"), ..Settings::default() };
-        let v = root(&s).join("0.3.19");
-        std::fs::create_dir_all(v.join("bin")).unwrap();
-        let bin = v.join("bin").join(exe_name("magnitude"));
-        std::fs::write(&bin, "").unwrap();
-        let m = MagnitudeInstall { version: Some("0.3.19".into()), bin: bin.clone(), managed: true };
-        std::fs::write(v.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
-        assert_eq!(installed(&s), Some(m.clone()));
-        // The manifest points at an old engines folder: the executable is found again in place.
-        let moved = MagnitudeInstall { bin: PathBuf::from("/gone/magnitude"), ..m.clone() };
-        std::fs::write(v.join(MANIFEST), serde_json::to_vec(&moved).unwrap()).unwrap();
-        assert_eq!(installed(&s), Some(m));
-        remove(&s).unwrap();
-        assert!(!root(&s).exists());
-        remove(&s).unwrap();
+    fn unpack_refuses_links_even_inside_the_folder() {
+        let (d, r) = try_unpack(&[("a/real.txt", b'0', "x"), ("b/link", b'2', "../a/real.txt")]);
+        assert!(r.unwrap_err().to_string().contains("link in archive"));
+        assert!(!d.path().join("out").join("inner").join("b").join("link").exists());
+        assert!(try_unpack(&[("a/real.txt", b'0', "x"), ("hard", b'1', "a/real.txt")]).1.is_err());
     }
 
     #[test]

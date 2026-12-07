@@ -11,7 +11,7 @@ This file records the changes in each version, loosely following [Keep a Changel
 
 ### 新增
 - 對話與 Agent 頁可以附加文件：PDF、Word（.docx）、PowerPoint（.pptx）、Excel（.xlsx）。程式在本機抽出文字後連同訊息一起送給模型，不會上傳到其他地方。單檔上限 32 MB，文字超過 20 萬字會截斷並標示；掃描的 PDF（沒有文字層）無法讀取，不做 OCR。
-- 新引擎 Magnitude（第三方、開源，Apache 2.0）：在「設定 → 引擎」安裝或移除，「執行」頁可啟動與停止。它自己管理模型，資料放在你的 `.magnitude` 資料夾，和你自行安裝的 Magnitude 共用；已經安裝或已在執行時直接沿用，本程式只會停止自己啟動的那一個。它的模型會出現在「對話」的模型來源，也會出現在 OpenAI 相容 API 的模型清單。
+- 新引擎 Magnitude（第三方、開源，Apache 2.0）：在「設定 → 引擎」安裝或移除，「執行」頁可啟動與停止。安裝位置和它的官方安裝程式相同（使用者資料夾下的 `.magnitude\cli` 與它的啟動器），下載後會核對檢查碼，Windows 上另外驗證發行者簽章，不會更動 PATH；「移除」只刪這兩處，模型與設定會保留。它自己管理模型，資料放在你的 `.magnitude` 資料夾，和你自行安裝的 Magnitude 共用；已經安裝或已在執行時直接沿用，本程式只會停止自己啟動的那一個。它的模型會出現在「對話」的模型來源，也會出現在 OpenAI 相容 API 的模型清單。
 - Windows 上的 AMD／Intel 獨立顯示卡現在也能讀到即時 VRAM 用量，JIT 判斷第二個模型能否並存時會用到。
 
 ### 變更
@@ -25,7 +25,7 @@ This file records the changes in each version, loosely following [Keep a Changel
 
 ### Added
 - Documents can be attached on the Chat and Agent pages: PDF, Word (.docx), PowerPoint (.pptx) and Excel (.xlsx). The text is extracted on this computer and sent to the model with your message; nothing is uploaded elsewhere. A file can be up to 32 MB, text past 200,000 characters is cut and marked, and scanned PDFs without a text layer can't be read (there is no OCR).
-- New engine: Magnitude (third-party, open source, Apache 2.0). Install or remove it under Settings → Engines, and start or stop it on the Run page. It manages its own models in your `.magnitude` folder, shared with a Magnitude you installed yourself; an existing install or a running service is used as it is, and this app only stops the one it started. Its models appear as a model source in Chat and in the model list of the OpenAI-compatible API.
+- New engine: Magnitude (third-party, open source, Apache 2.0). Install or remove it under Settings → Engines, and start or stop it on the Run page. It goes where Magnitude's own installer puts it (`.magnitude/cli` in your user folder, plus its launcher); the download is checked against the release checksum, the publisher signature is verified on Windows, and PATH is not changed. Remove deletes only those two places and keeps models and settings. It manages its own models in your `.magnitude` folder, shared with a Magnitude you installed yourself; an existing install or a running service is used as it is, and this app only stops the one it started. Its models appear as a model source in Chat and in the model list of the OpenAI-compatible API.
 - Live VRAM use is now read for AMD and Intel discrete GPUs on Windows, which JIT uses to decide whether a second model can stay loaded.
 
 ### Changed
