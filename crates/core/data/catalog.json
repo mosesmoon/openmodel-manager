@@ -1,6 +1,52 @@
 {
- "version": 2,
+ "version": 3,
  "models": [
+  {
+   "id": "inkling-2-mini",
+   "name": "Inkling 2 Mini",
+   "repo": "bartowski/Inkling-2-Mini-GGUF",
+   "release": "2026-11",
+   "params_b": 26.2,
+   "active_b": 3.4,
+   "layers": 24,
+   "kv_layers": 8,
+   "kv_heads": 8,
+   "head_dim": 128,
+   "experts": 128,
+   "experts_used": 8,
+   "ctx_max": 1048576,
+   "vision": true,
+   "quants": [
+    "Q2_K",
+    "IQ3_XXS",
+    "Q3_K_M",
+    "IQ4_XS",
+    "Q4_K_M",
+    "Q6_K",
+    "Q8_0"
+   ],
+   "size_gb": {
+    "Q2_K": 11.9,
+    "IQ3_XXS": 13.3,
+    "Q3_K_M": 14.6,
+    "IQ4_XS": 15.1,
+    "Q4_K_M": 18.7,
+    "Q6_K": 24.7,
+    "Q8_0": 27.8
+   },
+   "org": "Thinking Machines",
+   "tags": [
+    "chat",
+    "code",
+    "vision",
+    "reasoning"
+   ],
+   "desc": {
+    "zh-TW": "26B 的迴圈式 MoE：中段 12 層每個 token 重複執行 3 次，每次只用 3.4B；支援影像輸入與最長 1M 上下文。需要 llama.cpp b12611 以上。",
+    "en": "26B looped MoE: the middle 12 layers run three times per token with 3.4B active per pass; accepts images, up to 1M context. Needs llama.cpp b12611 or newer."
+   },
+   "origin": "US"
+  },
   {
    "id": "qwen3.8-flash-next",
    "name": "Qwen3.8 Flash-Next",
