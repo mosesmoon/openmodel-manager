@@ -18,6 +18,7 @@ An open-source, cross-platform (Windows / Linux / macOS) manager for local AI mo
   - [Strata](https://github.com/Niko1221/Strata): very large MoE models such as DeepSeek; supports Mac and AMD GPUs.
   - [vLLM](https://github.com/vllm-project/vllm): Linux, with NVIDIA CUDA or AMD ROCm.
   - [MLX](https://github.com/ml-explore/mlx-lm): macOS on Apple Silicon.
+  - Magnitude (third-party, open source, manages its own models)
 - **Model catalog**:
   - Filter recommendations by capability (chat / code / vision / reasoning), by country of origin (🇺🇸 🇨🇳 🇫🇷 …), or by Strata support.
   - Search Hugging Face directly.
@@ -26,7 +27,7 @@ An open-source, cross-platform (Windows / Linux / macOS) manager for local AI mo
 - **Crash recovery**: when a model fails to load, it works out why and retries automatically in compatibility mode.
 - **Chat** with local models or an AI service provider:
   - Providers: Anthropic, OpenAI, Google AI Studio, xAI Grok, NVIDIA NIM, or any OpenAI-compatible API.
-  - Tool calls, image input, and visible reasoning.
+  - Tool calls, image input, document attachments (PDF, Word, PowerPoint, Excel; text is extracted locally), and visible reasoning.
   - Replies render Markdown (tables, code blocks with a Copy button).
   - Chat history is saved on this computer; continue or delete a conversation, or turn saving off in Settings.
 - **Agent**: reads and writes files and runs commands inside a workspace folder you choose, with a visible step list.
