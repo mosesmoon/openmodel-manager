@@ -100,6 +100,17 @@ fn first_user_text(history: &[Value]) -> Option<String> {
 
 fn derive_title(history: &[Value]) -> String {
     let text = first_user_text(history).unwrap_or_default();
+    // Attached documents come first in the message; the title is what the person typed,
+    // or the first file name when they typed nothing.
+    let (mut rest, mut file) = (text.trim_start(), None);
+    while let Some(after) = rest.strip_prefix("<attachment name=\"") {
+        let Some(end) = after.find("</attachment>") else { break };
+        if file.is_none() {
+            file = after.split_once('"').map(|(n, _)| n);
+        }
+        rest = after[end + "</attachment>".len()..].trim_start();
+    }
+    let text = if rest.is_empty() { file.unwrap_or(rest) } else { rest };
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.is_empty() {
         FALLBACK_TITLE.into()
@@ -346,6 +357,16 @@ mod tests {
         p.title = String::new();
         save(&t.0, true, p.clone()).unwrap();
         assert_eq!(load(&t.0, &p.id).unwrap().title, "看看這張圖");
+
+        let doc = "<attachment name=\"a.pdf\">\nbody\n</attachment>\n\n<attachment name=\"b.docx\">\nx\n</attachment>\n\n";
+        let mut d = rec(ChatMode::Chat, vec![json!({"role": "user", "content": format!("{doc}summarise these")})]);
+        d.title = String::new();
+        save(&t.0, true, d.clone()).unwrap();
+        assert_eq!(load(&t.0, &d.id).unwrap().title, "summarise these");
+        let mut d = rec(ChatMode::Chat, vec![json!({"role": "user", "content": doc})]);
+        d.title = String::new();
+        save(&t.0, true, d.clone()).unwrap();
+        assert_eq!(load(&t.0, &d.id).unwrap().title, "a.pdf");
 
         let mut n = rec(ChatMode::Chat, vec![]);
         n.title = String::new();

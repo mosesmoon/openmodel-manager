@@ -144,7 +144,8 @@ fn pdf_text(bytes: &[u8]) -> Result<String, AttachError> {
     // pdf-extract can panic on malformed input; a bad attachment must not take the app down.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pdf_extract::extract_text_from_mem_by_pages(bytes))) {
         // The whole-document call glues pages together; keep a blank line between them.
-        Ok(Ok(pages)) => Ok(pages.join("\n\n")),
+        // Fonts often map common characters to radical code points; put the ordinary ones back.
+        Ok(Ok(pages)) => Ok(pages.join("\n\n").chars().map(crate::radicals::unify).collect()),
         Ok(Err(e)) => Err(bad(format!("pdf: {e}"))),
         Err(_) => Err(bad("pdf: could not be parsed")),
     }

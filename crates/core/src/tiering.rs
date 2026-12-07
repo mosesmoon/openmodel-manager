@@ -294,7 +294,8 @@ fn evaluate(shape: &ModelShape, m: &Machine, ctx: u64, kv_type: KvType, mmproj: 
     } else if p.gpu_weights == 0 {
         total_exp
     } else {
-        total_exp * cpu_weights / shape.total_bytes.max(1)
+        // Both factors are byte counts in the tens of GB: the product does not fit in u64.
+        (total_exp as u128 * cpu_weights as u128 / shape.total_bytes.max(1) as u128) as u64
     };
     let gpu_exp = total_exp - cpu_exp.min(total_exp);
     let gpu_active = active(p.gpu_weights, gpu_exp.min(p.gpu_weights));
@@ -652,6 +653,20 @@ mod tests {
         assert!(p.n_cpu_moe > 0 && p.n_cpu_moe < shape.layers());
         assert!(p.args.contains(&"--n-cpu-moe".to_string()));
         assert!(p.est_tps > 10.0, "MoE with experts in RAM should still be usable: {}", p.est_tps);
+    }
+
+    #[test]
+    fn large_moe_that_needs_a_layer_split_does_not_overflow() {
+        // Experts alone leave too much for the card, so layers are split as for a dense
+        // model. Expert bytes times CPU bytes is past u64 here.
+        let mut shape = dense(30, 1.0);
+        shape.layer_expert_bytes = vec![GIB / 2; 30];
+        shape.expert_count = 64;
+        shape.expert_used = 8;
+        let p = plan(&shape, &gpu(12), &PlanOptions { ctx: Some(8192), ..Default::default() });
+        assert_eq!(p.n_cpu_moe, 0);
+        assert!(p.gpu_layers > 0 && p.gpu_layers < 30, "{}", p.gpu_layers);
+        assert!(p.est_tps > 0.0 && p.est_tps.is_finite());
     }
 
     #[test]

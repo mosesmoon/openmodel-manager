@@ -255,6 +255,12 @@ function inline(s: string, noLink = false, depth = 0): ReactNode[] {
 
     if (c === "\\" && i + 1 < s.length && PUNCT.test(s[i + 1])) { buf += s[i + 1]; i += 2; continue; }
 
+    // Models write <br> for a line break inside table cells; it is the only tag given a meaning.
+    if (c === "<") {
+      const m = /^<br\s*\/?>/i.exec(s.slice(i, i + 8));
+      if (m) { add(<br />); i += m[0].length; continue; }
+    }
+
     if (c === "`") {
       let n = 1;
       while (s[i + n] === "`") n++;

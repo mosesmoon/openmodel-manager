@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod attach;
+mod radicals;
 pub mod catalog;
 pub mod chatlog;
 pub mod config;
